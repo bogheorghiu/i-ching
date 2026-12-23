@@ -571,8 +571,11 @@ def record_request(a, purpose, request, prompt, role, frames):
 
 def account(w, tdir, rows, prompt_shas):
     """17.5.4: every recorded run has its transcript, opened on the prompt it was recorded with unless it is void,
-    and every transcript opened on one of the test's prompts is a ledger row exactly once."""
+    and every transcript opened on one of the test's prompts is a ledger row exactly once, except a run
+    that an infrastructure stop names: record() stops before it writes the row, so the re-run that 17.7.5 allows after
+    that stop could otherwise never be scored."""
     ids = [r["agent_id"] for r in read_jsonl(ledger_path(w))]
+    exempt = {s.get("agent_id") for s in read_jsonl(os.path.join(w, "stops.jsonl")) if s["kind"] == INFRA}
     for r in rows:
         path = transcript(tdir, r["agent_id"])
         found(os.path.isfile(path), "a recorded run has no transcript")
@@ -583,7 +586,8 @@ def account(w, tdir, rows, prompt_shas):
         first = first_message(path)
         if first is not None and sha_text(first) in prompt_shas:
             aid = os.path.basename(path)[len("agent-"):-len(".jsonl")]
-            found(ids.count(aid) == 1, "a run whose prompt is the test's is not in the ledger exactly once")
+            found(aid in exempt or ids.count(aid) == 1,
+                  "a run whose prompt is the test's is not in the ledger exactly once")
 
 
 def reminder_count(w):
@@ -1233,7 +1237,8 @@ def main(argv=None):
         print(f"stop: {e}")
         if a.cmd in ("run", "score"):
             append_jsonl(os.path.join(a.workdir, "stops.jsonl"), {"frame": a.frame, "run": a.run, "kind": e.kind,
-                                                                  "cause": str(e), "time": now()})
+                                                                  "cause": str(e), "time": now(),
+                                                                  "agent_id": getattr(a, "agent_id", None)})
         return 2
     except ct.Stop as e:
         print(f"refused: {e}")
