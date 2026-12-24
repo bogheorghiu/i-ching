@@ -1582,7 +1582,7 @@ def _():
 @case("re-run: the stop must be of the same frame and of the run just before")
 def _():
     out = []
-    for change, run in (({"frame": 1}, 2), ({"run": 2}, 2), ({}, 3)):
+    for change, run in (({"frame": 1}, 2), ({"run": 3}, 2), ({}, 3)):
         c = at("allowed0")
         deviate(c, f"8. **Invented: frame 0, run {run}.**")
         edit_rows(c.w("stops.jsonl"), lambda r: r[0].update(change))
@@ -1621,8 +1621,16 @@ def _():
 def _():
     c = at("allowed0")
     ok(judge(c, 0, 0, 2, run=2, deviation=8))
-    n = len(c.ledger())
-    return each(refused(judge(c, 0, 2, 2), "run 1 of frame 0 is closed"), len(c.ledger()) == n)
+    complete(c, c.lost)
+    named = give(c, judge_args(0, 0), c.lost, js({"pick": 1, "reason": "x"}))
+    c2 = frame0(range(8), skip=(19,))
+    stop_for_a_time(c2, 0, c2.t(c2.ledger()[-1]["agent_id"]), lack_effort)      # a stop that names no agent
+    deviate(c2, ALLOWED)
+    ok(judge(c2, 0, 0, 2, run=2, deviation=8))
+    n = len(c2.ledger())
+    closed = "run 1 of frame 0 is closed"
+    return each(refused(named, closed), refused(judge(c2, 0, 19, 2), closed),
+                len(c2.ledger()) == n)
 
 
 def stop_for_a_time(c, k, path, change):
@@ -1633,26 +1641,70 @@ def stop_for_a_time(c, k, path, change):
     write(path, text)
 
 
-@case("stopped run: no further round, whatever the kind of the stop and though its cause is put right")
+def complete(c, agent_id):
+    """The transcript catches up with the work: the field it lacked is there."""
+    edit_rows(c.t(agent_id), lambda r: r[-1].update(effort="medium"))
+
+
+@case("stopped run: while the agent an infrastructure stop names is not recorded, no other agent is, for any round")
 def _():
-    infra, other = at("stopped0"), at("rounds0")
-    ok(judge(other, 0, 1, 2))
-    stop_for_a_time(other, 0, other.w("ledger.jsonl"), lambda r: r[-1].update(reply="x"))
-    out = []
-    for c, kind, cause in ((infra, "infrastructure", "transcript lacks the model or the effort"),
-                           (other, "other", "the ledger's reply differs from the transcript's message")):
-        before = files(c)
-        out += [[s["kind"] for s in c.stopped()] == [kind],
-                refused(judge(c, 0, 0, 2), f"run 1 of frame 0 has stopped ({cause}): a stopped run goes on only as "
-                                           "the next run, under a deviation"), files(c) == before]
-    return each(*out)
+    c = at("stopped0")
+    before = files(c)
+    said = (f"run 1 of frame 0 stopped on agent {c.lost}: record that agent once its cause is put right, or go on only "
+            "as the next run, under a deviation")
+    out = [refused(judge(c, 0, r, 2), said) for r in (0, 7)]
+    complete(c, c.lost)
+    return each(*out, refused(judge(c, 0, 0, 2), said), files(c) == before)
+
+
+@case("stopped run: the named agent is recorded once its transcript is complete, and the run goes on to its score")
+def _():
+    c = at("rounds0")
+    answer = js({"pick": pick_for(c, 0, True), "reason": "x"})
+    aid = transcript(c, prompts(c, 0)[0], answer, change=lack_effort)
+    early = [give(c, judge_args(0, 0), aid, answer) for _ in range(2)]
+    complete(c, aid)
+    late = give(c, judge_args(0, 0), aid, answer)
+    play(c, 0, range(8), skip=(0,))
+    out = score(c, 0)
+    return each(*(stops(e, "effort") for e in early), late[0] == 0, c.ledger()[-20]["agent_id"] == aid, out[0] == 0,
+                scored(out)["H"] == "8")
+
+
+@case("stopped run: a stop of kind other holds nothing up: the same command, put right, is recorded")
+def _():
+    c = at("caught")
+    aid = transcript(c, prompts(c, 1)[0], GOOD_PICK)
+    reply = os.path.join(c.base, "reply.txt")
+    write(reply, GOOD_PICK)
+    slip = cli(c, *judge_args(1, 0), "--agent-id", aid, "--reply-file", reply, "--transcripts", c.base)
+    other = fork(c)
+    good = give(c, judge_args(1, 0), aid, GOOD_PICK)
+    play(c, 1, range(8), skip=(0,))
+    # the accounting is what stands behind it: another agent in the first one's place leaves a transcript unrecorded
+    play(other, 1, range(8))
+    return each(stops(slip, "a recorded run has no transcript"),
+                [(s["kind"], s["agent_id"]) for s in other.stopped()] == [("other", aid)], good[0] == 0,
+                score(c, 1)[0] == 0, stops(score(other, 1), "not in the ledger exactly once"))
+
+
+@case("stopped run: a stop that names no agent holds nothing up")
+def _():
+    c = frame0(range(8), skip=(19,))
+    stop_for_a_time(c, 0, c.t(c.ledger()[-1]["agent_id"]), lack_effort)
+    return each([(s["kind"], s["agent_id"]) for s in c.stopped()] == [("infrastructure", None)],
+                judge(c, 0, 19, 2)[0] == 0)
 
 
 @case("stopped run: a stop in one frame's run 1 does not hold up another frame's run 1")
 def _():
-    c = at("caught")
-    stop_for_a_time(c, 0, c.t(c.ledger()[-1]["agent_id"]), lack_effort)
-    return each([(s["frame"], s["run"]) for s in c.stopped()] == [(0, 1)], judge(c, 1, 0, 2) == (0, "valid pick 2\n"))
+    c = at("stopped0")
+    deviate(c, ALLOWED)
+    play(c, 0, range(8), run=2, deviation=8)
+    ok(score(c, 0, 2))
+    ok(rounds(c, 1))
+    return each([(s["frame"], s["run"], s["agent_id"]) for s in c.stopped()] == [(0, 1, c.lost)],
+                judge(c, 1, 0, 2) == (0, "valid pick 2\n"))
 
 
 @case("stopped run: the next run, under a deviation, goes on through its 20 rounds and is scored")

@@ -539,7 +539,8 @@ def record(a, purpose, request, prompt, role, frames=None, **extra):
     need(all(r["agent_id"] != a.agent_id for r in ledger), "this agent's run is already in the ledger")
     path = transcript(a.transcripts, a.agent_id)
     need(os.path.isfile(path), "no transcript for this agent id")
-    reply = open(a.reply_file, "rb").read().decode("utf-8")   # not read_text, which turns a CR of the message into LF
+    with open(a.reply_file, "rb") as f:
+        reply = f.read().decode("utf-8")   # not read_text, which turns a CR of the message into LF
     run = read_run(path)
     need(not reply_differs(run, reply), "the reply file differs from the transcript's message")
     if not purpose.startswith("dry-"):
@@ -1092,10 +1093,13 @@ def cmd_run(a):
     check_order(w, a.transcripts, a.frame, inp)
     rows = judge_rows(w, a.frame)
     need(not any(r["run"] > a.run for r in rows), f"run {a.run} of frame {a.frame} is closed: a later run has begun")
-    causes = [s["cause"] for s in read_jsonl(os.path.join(w, "stops.jsonl"))
-              if s["frame"] == a.frame and s["run"] == a.run]
-    need(not causes, f"run {a.run} of frame {a.frame} has stopped ({'; '.join(causes)}): a stopped run goes on only as "
-                     "the next run, under a deviation")
+    # Another agent in the place of one whose answer is not recorded would be a second try without a deviation.
+    waiting = {s["agent_id"] for s in read_jsonl(os.path.join(w, "stops.jsonl"))
+               if s["frame"] == a.frame and s["run"] == a.run and s["kind"] == INFRA and s.get("agent_id")}
+    waiting -= {r["agent_id"] for r in read_jsonl(ledger_path(w))}
+    need(waiting <= {a.agent_id}, f"run {a.run} of frame {a.frame} stopped on agent {', '.join(sorted(waiting))}: "
+                                  "record that agent once its cause is put right, or go on only as the next run, "
+                                  "under a deviation")
     if a.run > 1:
         need(any(s["frame"] == a.frame and s["run"] == a.run - 1 and s["kind"] == INFRA
                  for s in read_jsonl(os.path.join(w, "stops.jsonl"))),
