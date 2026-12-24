@@ -914,14 +914,15 @@ def _():
 def _():
     c, c2, c3 = at("dry-runs"), at("rounds0"), at("pool")
     no_file = topics_cmd(c)
-    pool_file = os.path.join(c2.W, "dry-instructions.json")
-    write(pool_file, read(pool_file) + "\n")
+    base_file = c2.w("dry-instructions.json")
+    write(base_file, read(base_file) + "\n")
     os.remove(c3.w("dry-instructions.json"))
     res = judge(c2, 0, 0, 1)
     ct.RULE = c2.rule
     return each(refused(no_file, "no baseline"), stops(res, "dry-baseline-sha256"), c2.stopped()[0]["kind"] == "other",
                 refused(writer(c3, "writer-request.txt", js(FRAMES)), "no baseline"),
-                raises(lambda: m.check_baseline(c2.W, {"instructions": json.loads(read(pool_file))})))
+                *(raises(lambda: m.check_baseline(x.W, {"instructions": json.loads(read(base_file))}))
+                  for x in (c2, c3)))
 
 
 @case("topics and pool: a dry prompt that is not its rebuild, or not the one its last run had, is refused")
@@ -1153,16 +1154,17 @@ def _():
                             "gloss": "An invented gloss."}])
 
 
-@case("writer: one void run, then a valid one; a third run, or a request not open, is refused")
+@case("writer: one void run, then a valid one; a request answered or not made is not open, for the checker too")
 def _():
-    c = at("pool")
+    c, c2 = at("pool"), at("checked")
     first = writer(c, "writer-request.txt", js(FRAMES), tools=("Read",))
     second = writer(c, "writer-request.txt", js(FRAMES))
     third = writer(c, "writer-request.txt", js(FRAMES))
     none = dorun(c, ["frames", "add", "--request", "checker-request-1.txt"], "x", "x")
     rows = c.ledger()[3:]
     return each(void(first), second[0] == 0, refused(third, "not an open writer request"), refused(none, "not an open"),
-                [r["attempt"] for r in rows] == [1, 2])
+                [r["attempt"] for r in rows] == [1, 2],
+                refused(checker(c2, "checker-request-1.txt", checker_answer(range(4))), "not an open checker request"))
 
 
 @case("writer and checker: two void runs of one request stop, and a third run stops before it is recorded")
@@ -1250,11 +1252,14 @@ def _():
                 log_case(lambda r: r.remove(event(r, "verdict", n=2)), "is not"))
 
 
-@case("frames log: a valid run whose events were taken out is refused")
+@case("frames log: a valid run whose events, or one of them, were taken out is refused")
 def _():
-    c = at("checked")
-    edit_rows(c.w("frames-log.jsonl"), lambda r: r.__delitem__(slice(-4, None)))
-    return refused(finish(c), "a valid writer or checker run is not in the frames log in full")
+    out = []
+    for n in (1, 4):
+        c = at("checked")
+        edit_rows(c.w("frames-log.jsonl"), lambda r: r.__delitem__(slice(-n, None)))
+        out.append(refused(finish(c), "a valid writer or checker run is not in the frames log in full"))
+    return each(*out)
 
 
 @case("frames log: a request that is not the one the log so far gives is refused, by name, frames or text")
@@ -1308,6 +1313,24 @@ def _():
         c = rewritten()
         transcript(c, read(c.w(name)), "x")
         out.append(stops(finish(c), "not in the ledger exactly once"))
+    return each(*out)
+
+
+@case("finish: a run left out of a request that has no recorded run stops: a rewrite asked, then the frame struck")
+def _():
+    c = at("pool")
+    ok(writer(c, "writer-request.txt", js(list(SHORT.values()))))
+    lists(c)
+    ok(checker(c, "checker-request-1.txt", checker_answer((0, 2, 3))))
+    c2 = fork(c)
+    ok(writer(c2, "writer-retry-request-1.txt", js([{"frame": 1, "text": FRAMES[1]}])))
+    lists(c2)
+    out = []
+    for x, name in ((c, "writer-retry-request-1.txt"), (c2, "checker-request-2.txt")):
+        ok(strike(x, 1))
+        out.append(finish(fork(x))[0] == 0)
+        transcript(x, read(x.w(name)), "x")
+        out.append(stops(finish(x), "not in the ledger exactly once"))
     return each(*out)
 
 
@@ -1448,13 +1471,16 @@ def _():
 
 @case("run: instruction files other than the dry runs' are an infrastructure stop, for the writer too")
 def _():
-    c = at("rounds0")
     other = [INSTR + [{"path": "/repo/AGENTS.md", "content": "x"}], INSTR[:1], [INSTR[0], {**INSTR[1], "content": "x"}]]
-    out = [stops(judge(c, 0, 0, 2, instr=i), "instruction files differ") for i in other]
-    return each(*out, [s["kind"] for s in c.stopped()] == ["infrastructure"] * 3,
+    out = []
+    for i in other:
+        c = at("rounds0")
+        out += [stops(judge(c, 0, 0, 2, instr=i), "instruction files differ"),
+                [s["kind"] for s in c.stopped()] == ["infrastructure"]]
+    return each(*out,
                 stops(writer(at("pool"), "writer-request.txt", js(FRAMES), instr=INSTR[:1]),
                       "instruction files differ"),
-                judge(c, 0, 0, 2, instr=INSTR[::-1])[0] == 0)
+                judge(at("rounds0"), 0, 0, 2, instr=INSTR[::-1])[0] == 0)
 
 
 @case("record: no transcript, a reply that is not the transcript's message, and a run already recorded are refused")
@@ -1472,6 +1498,15 @@ def _():
     return each(refused(none, "no transcript for this agent id"), refused(path, "not a plain name"),
                 refused(differs, "the reply file differs"), same, good[0] == 0,
                 refused(again, "already in the ledger"), files(c) == before)
+
+
+@case("record: the reply file is compared as it stands: a carriage return of the message is kept, one added refused")
+def _():
+    c = at("rounds0")
+    answer = GOOD_PICK.replace(" ", "\r\n")
+    good = judge(c, 0, 0, 2, answer=answer)
+    return each(good == (0, "valid pick 2\n"), c.ledger()[-1]["reply"] == answer,
+                refused(judge(c, 0, 1, 2, answer=GOOD_PICK + "\n", reply=GOOD_PICK + "\r\n"), "the reply file differs"))
 
 
 @case("record: every row holds the hash of its prompt and of its reminders, and the counts say how many differ")
@@ -1585,10 +1620,47 @@ def _():
 @case("re-run: a run is closed once a later run of the frame has a recorded round")
 def _():
     c = at("allowed0")
-    before = judge(c, 0, 1, 2)
     ok(judge(c, 0, 0, 2, run=2, deviation=8))
     n = len(c.ledger())
-    return each(before[0] == 0, refused(judge(c, 0, 2, 2), "run 1 of frame 0 is closed"), len(c.ledger()) == n)
+    return each(refused(judge(c, 0, 2, 2), "run 1 of frame 0 is closed"), len(c.ledger()) == n)
+
+
+def stop_for_a_time(c, k, path, change):
+    """A stop that score finds in frame k's run 1 in a file that is then put back as it was."""
+    text = read(path)
+    edit_rows(path, change)
+    assert stops(score(c, k))
+    write(path, text)
+
+
+@case("stopped run: no further round, whatever the kind of the stop and though its cause is put right")
+def _():
+    infra, other = at("stopped0"), at("rounds0")
+    ok(judge(other, 0, 1, 2))
+    stop_for_a_time(other, 0, other.w("ledger.jsonl"), lambda r: r[-1].update(reply="x"))
+    out = []
+    for c, kind, cause in ((infra, "infrastructure", "transcript lacks the model or the effort"),
+                           (other, "other", "the ledger's reply differs from the transcript's message")):
+        before = files(c)
+        out += [[s["kind"] for s in c.stopped()] == [kind],
+                refused(judge(c, 0, 0, 2), f"run 1 of frame 0 has stopped ({cause}): a stopped run goes on only as "
+                                           "the next run, under a deviation"), files(c) == before]
+    return each(*out)
+
+
+@case("stopped run: a stop in one frame's run 1 does not hold up another frame's run 1")
+def _():
+    c = at("caught")
+    stop_for_a_time(c, 0, c.t(c.ledger()[-1]["agent_id"]), lack_effort)
+    return each([(s["frame"], s["run"]) for s in c.stopped()] == [(0, 1)], judge(c, 1, 0, 2) == (0, "valid pick 2\n"))
+
+
+@case("stopped run: the next run, under a deviation, goes on through its 20 rounds and is scored")
+def _():
+    c = at("allowed0")
+    first = judge(c, 0, 0, pick_for(c, 0, True), run=2, deviation=8)
+    play(c, 0, range(8), run=2, deviation=8, skip=(0,))
+    return each(first[0] == 0, scored(score(c, 0, 2))["H"] == "8")
 
 
 def scored_twice():
@@ -1596,11 +1668,7 @@ def scored_twice():
     for a time); run 2, under a deviation, with 3 hits."""
     if "twice" not in BUILT:
         c = at("played0")
-        path = c.t(c.ledger()[-1]["agent_id"])
-        text = read(path)
-        edit_rows(path, lack_effort)
-        assert stops(score(c, 0), "effort")
-        write(path, text)
+        stop_for_a_time(c, 0, c.t(c.ledger()[-1]["agent_id"]), lack_effort)
         deviate(c, ALLOWED)
         play(c, 0, range(3), run=2, deviation=8)
         BUILT["twice"] = c
@@ -1677,6 +1745,18 @@ def _():
     return each(good[0] == 0, account_words(fork(c), {"kind": "other"}), account_words(fork(c), {"agent_id": None}),
                 account_words(fork(c), {"agent_id": "absent"}), account_words(fork(c), {"agent_id": "a99999"}),
                 account_words(fork(c), stray=True))
+
+
+@case("accounting: a stop written by hand that names a transcript which reads fine exempts nothing")
+def _():
+    c = at("allowed0")
+    play(c, 0, range(8), run=2, deviation=8)
+    healthy = transcript(c, prompts(c, 0)[3], GOOD_PICK)
+    edit_rows(c.w("stops.jsonl"), lambda r: r.append({**r[0], "run": 2, "agent_id": healthy}))
+    named = stops(score(c, 0, 2), "not in the ledger exactly once")
+    write(c.w("dry-instructions.json"), "[]")
+    ct.RULE = c.rule
+    return each(named, not m.stops_again(c.W, c.t(healthy)), m.stops_again(c.W, c.t(c.lost)))
 
 
 @case("accounting: a run that a stop of kind other left out of the ledger still stops the score")
@@ -1758,8 +1838,6 @@ def _():
     out = []
     for name in (None, "writer-request.txt", "checker-request-1.txt", "dry-judge-prompt.txt"):
         c = at("played0")
-        if name:
-            os.remove(c.w("frames-log.jsonl"))
         transcript(c, read(c.w(name)) if name else prompts(c, 0)[3], GOOD_PICK)
         out.append(stops(score(c, 0), "not in the ledger exactly once") and c.stopped()[0]["kind"] == "other")
     c = at("caught")

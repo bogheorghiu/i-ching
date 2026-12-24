@@ -539,7 +539,7 @@ def record(a, purpose, request, prompt, role, frames=None, **extra):
     need(all(r["agent_id"] != a.agent_id for r in ledger), "this agent's run is already in the ledger")
     path = transcript(a.transcripts, a.agent_id)
     need(os.path.isfile(path), "no transcript for this agent id")
-    reply = read_text(a.reply_file)
+    reply = open(a.reply_file, "rb").read().decode("utf-8")   # not read_text, which turns a CR of the message into LF
     run = read_run(path)
     need(not reply_differs(run, reply), "the reply file differs from the transcript's message")
     if not purpose.startswith("dry-"):
@@ -569,13 +569,23 @@ def record_request(a, purpose, request, prompt, role, frames):
     return run
 
 
+def stops_again(w, path):
+    """Whether record() would again stop on this transcript for a cause in the infrastructure."""
+    try:
+        check_baseline(w, read_run(path))
+    except Found as e:
+        return e.kind == INFRA
+    return False
+
+
 def account(w, tdir, rows, prompt_shas):
     """17.5.4: every recorded run has its transcript, opened on the prompt it was recorded with unless it is void,
     and every transcript opened on one of the test's prompts is a ledger row exactly once, except a run
     that an infrastructure stop names: record() stops before it writes the row, so the re-run that 17.7.5 allows after
-    that stop could otherwise never be scored."""
+    that stop could otherwise never be scored. stops.jsonl is a work file, so its word is not enough: a transcript that
+    reads fine now is not exempt, or a row written by hand could hide a judge run whose pick did not suit."""
     ids = [r["agent_id"] for r in read_jsonl(ledger_path(w))]
-    exempt = {s.get("agent_id") for s in read_jsonl(os.path.join(w, "stops.jsonl")) if s["kind"] == INFRA}
+    named = {s.get("agent_id") for s in read_jsonl(os.path.join(w, "stops.jsonl")) if s["kind"] == INFRA}
     for r in rows:
         path = transcript(tdir, r["agent_id"])
         found(os.path.isfile(path), "a recorded run has no transcript")
@@ -586,7 +596,7 @@ def account(w, tdir, rows, prompt_shas):
         first = first_message(path)
         if first is not None and sha_text(first) in prompt_shas:
             aid = os.path.basename(path)[len("agent-"):-len(".jsonl")]
-            found(aid in exempt or ids.count(aid) == 1,
+            found((aid in named and stops_again(w, path)) or ids.count(aid) == 1,
                   "a run whose prompt is the test's is not in the ledger exactly once")
 
 
@@ -1082,6 +1092,10 @@ def cmd_run(a):
     check_order(w, a.transcripts, a.frame, inp)
     rows = judge_rows(w, a.frame)
     need(not any(r["run"] > a.run for r in rows), f"run {a.run} of frame {a.frame} is closed: a later run has begun")
+    causes = [s["cause"] for s in read_jsonl(os.path.join(w, "stops.jsonl"))
+              if s["frame"] == a.frame and s["run"] == a.run]
+    need(not causes, f"run {a.run} of frame {a.frame} has stopped ({'; '.join(causes)}): a stopped run goes on only as "
+                     "the next run, under a deviation")
     if a.run > 1:
         need(any(s["frame"] == a.frame and s["run"] == a.run - 1 and s["kind"] == INFRA
                  for s in read_jsonl(os.path.join(w, "stops.jsonl"))),
