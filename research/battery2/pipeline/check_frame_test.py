@@ -1009,6 +1009,22 @@ def _():
     return each(*out)
 
 
+@case("topics and pool: a dry round newer than the baseline is refused until dry-score has read it")
+def _():
+    out = []
+    for stage, command in (("dry", topics_cmd), ("topics", pool_cmd)):
+        c = at(stage)
+        for role in m.ROLES:
+            ok(dry_run(c, role, instr=INSTR[:1]))
+        before = files(c)
+        out += [refused(command(c), "the baseline is not the last dry round's"), files(c) == before]
+    c = at("dry")
+    for role in m.ROLES:
+        ok(dry_run(c, role, instr=INSTR[:1]))
+    ok(dry_score(c))
+    return each(*out, topics_cmd(c)[0] == 0)
+
+
 @case("prompts: each file must exist and hold each of its placeholders exactly once")
 def _():
     out = []
@@ -1555,6 +1571,15 @@ def _():
     return each(*out, stops(res, "transcript lacks JSON lines"), c.stopped()[0]["kind"] == "infrastructure")
 
 
+def note(text, **kw):
+    """A queued_command as the harness writes it: before the prompt with no commandMode, later with one."""
+    return {"type": "attachment", "attachment": {"type": "queued_command", "prompt": text, "source_uuid": "x", **kw}}
+
+
+NOTICE = {"commandMode": "task-notification", "origin": {"kind": "task-notification", "producer": "session-task"}}
+MESSAGE = "The coordinator sent a message while you were working: Look again."
+
+
 def said(text, **kw):
     return {"type": "user", "message": {"role": "user", "content": text}, **kw}
 
@@ -1579,6 +1604,33 @@ def _():
     return each(*out)
 
 
+@case("run: a message to a working agent is a continuation in the harness's own forms, a meta row or a queued command")
+def _():
+    forms = [said(MESSAGE, isMeta=True, origin={"kind": "coordinator"}), said("Look again.", isMeta=True),
+             said([{"type": "text", "text": MESSAGE}], isMeta=True), note("A background task ended.", **NOTICE),
+             note("Look again.", isMeta=True, origin={"kind": "unclassified"}),
+             {"type": "attachment", "attachment": {"type": "queued_command"}}]
+    out = []
+    for row in forms:
+        for place in (5, 6, 99):                                    # after the first turn, the hand-back, the end
+            c = at("rounds0")
+            res = judge(c, 0, 0, 3, change=lambda rows: delivered(rows) or rows.insert(place, row))
+            out.append(stops(res, "the agent was continued") and c.stopped()[0]["kind"] == "infrastructure")
+    return each(*out)
+
+
+@case("run: what the harness says before the first turn is no continuation: reminders, and a note before the prompt")
+def _():
+    def spawned(rows):
+        rows.insert(2, said("<system-reminder> Your final report is delivered through SubagentHandback.", isMeta=True))
+        rows.insert(2, note("A note at the start.", isMeta=True, origin={"kind": "unclassified"}))
+        rows.insert(0, note("A note before the prompt.", isMeta=True, origin={"kind": "unclassified"}))
+        delivered(rows)
+    c = at("dry-runs")
+    return each(judge(at("rounds0"), 0, 0, 3, change=spawned) == (0, "valid pick 3\n"),
+                *(dry_run(c, role, change=spawned)[0] == 0 for role in m.ROLES), dry_score(c)[0] == 0)
+
+
 @case("run: the writer's, the checker's and a dry agent's continuation stops too")
 def _():
     def again(rows):
@@ -1590,10 +1642,10 @@ def _():
         *(dry_run(at("dry-runs"), role, change=again) for role in m.ROLES))))
 
 
-@case("run: tool results, reminders and attachments after the first message are no continuation")
+@case("run: tool results, and reminders and attachments that are no message, are no continuation")
 def _():
     c, c2 = at("rounds0"), at("dry-runs")
-    late = judge(c, 0, 0, 3, change=lambda rows: delivered(rows) or rows.append(said("names", isMeta=True)))
+    late = judge(c, 0, 0, 3, change=lambda rows: delivered(rows) or rows.insert(2, said("names", isMeta=True)))
     dry = [dry_run(c2, role, change=delivered) for role in m.ROLES]
     return each(late == (0, "valid pick 3\n"), *(d[0] == 0 for d in dry), dry_score(c2)[0] == 0)
 
@@ -1742,6 +1794,19 @@ def _():
                 {r["reminder_sha256"] for r in rows[:-1]} == {m.sha_text("a reminder")},
                 out["reminder rows"] == "2 distinct", c.frames["reminder rows"] == "1 distinct",
                 all(r[k] for r in rows for k in ("time", "agent_id", "request")))
+
+
+@case("record: a note the harness gives before the first turn counts among the reminders; the counts show it")
+def _():
+    c = at("rounds0")
+    text = "A note before the prompt."
+    ok(judge(c, 0, 0, pick_for(c, 0, True), change=lambda rows: rows.insert(0, note(text, isMeta=True))))
+    ok(judge(c, 0, 1, pick_for(c, 1, True), change=lambda rows: rows.insert(2, note("Another.", isMeta=True))))
+    play(c, 0, range(9), skip=(0, 1))
+    hashes = [r["reminder_sha256"] for r in c.ledger() if r["purpose"] == "judge"]
+    return each(hashes[0] == m.sha_text(text + "\na reminder"), hashes[1] == m.sha_text("a reminder\nAnother."),
+                set(hashes[2:]) == {m.sha_text("a reminder")},
+                scored(score(c, 0))["reminder rows"] == "3 distinct")
 
 
 @case("run: attempt 2 only after a void attempt 1, and each attempt once")

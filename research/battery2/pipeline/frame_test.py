@@ -303,7 +303,7 @@ def cmd_topics(a):
     _, bands = test_topics(w, verdicts)
     check_dry_prompts(w)
     need(os.path.isfile(baseline_path(w)), "the dry runs have no baseline (dry-score)")
-    check_dry_runs(w, a.transcripts)
+    check_dry_round(w, a.transcripts)
     print(f"probe-topics-sha256: {ct.file_sha(os.path.join(w, 'test-topics.txt'))}")
     print(f"verdicts-sha256: {ct.file_sha(a.verdicts)}")
     print(f"norm-mode: {ct.norm_mode()}")
@@ -389,7 +389,7 @@ def cmd_pool(a):
     c = seed_commit(a.repo)
     topics_record(w, a.verdicts, merged_rule(a.repo))
     check_dry_prompts(w)
-    check_dry_runs(w, a.transcripts)
+    check_dry_round(w, a.transcripts)
     files = draw_files(w, a.items, read_json(a.verdicts), c)
     for name, content in files.items():
         (write_json if name.endswith(".json") else write_text)(os.path.join(w, name), content)
@@ -406,12 +406,22 @@ def cmd_pool(a):
 
 
 # ----------------------------------------------------------------------------- transcripts (17.5.3)
-def second_message(row):
-    """A user row that is not the harness's: it also writes tool results and its isMeta reminders as user rows."""
+def queued(row):
+    """The text of a queued_command attachment, the harness's form for a note it hands an agent, or None."""
+    a = row.get("attachment") or {}
+    return (a.get("prompt") or "") if row.get("type") == "attachment" and a.get("type") == "queued_command" else None
+
+
+def continues(row, begun):
+    """Whether a row other than the prompt is a second message. begun: the agent has already had a turn. The harness
+    writes a message to a working agent as an isMeta user row, the form it also uses for the reminders it gives before
+    the first turn, so only the place tells them apart; the same holds for queued_command."""
+    if queued(row) is not None:
+        return begun
     blocks = (row.get("message") or {}).get("content")
     result = isinstance(blocks, list) and blocks and all(isinstance(b, dict) and b.get("type") == "tool_result"
                                                          for b in blocks)
-    return row.get("type") == "user" and not row.get("isMeta") and not result
+    return row.get("type") == "user" and not result and (begun or not row.get("isMeta"))
 
 
 def read_run(path):
@@ -428,9 +438,11 @@ def read_run(path):
     first = next((r for r in rows if r.get("type") == "user"), None)
     found(first is not None and isinstance((first.get("message") or {}).get("content"), str),
           "transcript lacks the first user message", INFRA)
-    found(not any(second_message(r) for r in rows[rows.index(first) + 1:]), "the agent was continued", INFRA)
     assistants = [r for r in rows if r.get("type") == "assistant"]
     found(assistants, "transcript lacks an assistant row", INFRA)
+    begin = rows.index(assistants[0])
+    found(not any(continues(r, n > begin) for n, r in enumerate(rows) if r is not first), "the agent was continued",
+          INFRA)
     tools, handbacks = [], []
     for r in assistants:
         msg = r.get("message") or {}
@@ -454,8 +466,9 @@ def read_run(path):
                   "transcript lacks an instruction file's path or content", INFRA)
             files.append([f["path"], sha_text(f["content"])])
     reminders = [c if isinstance(c, str) else json.dumps(c, ensure_ascii=False, sort_keys=True)
-                 for c in ((r.get("message") or {}).get("content") for r in rows
-                           if r.get("type") == "user" and r.get("isMeta"))]
+                 for c in ((r.get("message") or {}).get("content") if r.get("type") == "user" else queued(r)
+                           for r in rows[:begin]
+                           if r.get("type") == "user" and r.get("isMeta") or queued(r) is not None)]
     return {"first": first["message"]["content"], "assistants": assistants, "tools": tools, "handbacks": handbacks,
             "pairs": {(r["message"]["model"], e) for r in assistants
                       for e in (r["effort"], r.get("perTurnEffort", r["effort"]))}, "instructions": sorted(files),
@@ -646,8 +659,9 @@ def account(w, tdir, rows, prompt_shas, inp=None):
 
 
 def reminder_count(w):
-    """The harness's isMeta rows (the session's named agents are listed there) are not in the instructions
-    comparison, so how many different ones the runs saw goes to the owner; it should be 1 and stops nothing."""
+    """What the harness told a run before its first turn (its isMeta rows, where the session's named agents are listed,
+    and its queued_command notes) is not in the instructions comparison, so how many different ones the runs saw goes
+    to the owner; it should be 1 and stops nothing."""
     return f"reminder rows: {len({r['reminder_sha256'] for r in read_jsonl(ledger_path(w))})} distinct"
 
 
@@ -736,6 +750,13 @@ def check_dry_runs(w, tdir):
     except Found as e:
         raise Found(f"a dry run is invalid ({e})", e.kind)
     return lists[0], counts
+
+
+def check_dry_round(w, tdir):
+    """The baseline the topics record pins must be of the last round: a newer one that dry-score has not read would
+    leave an old baseline, and every real run would stop on it."""
+    files, _ = check_dry_runs(w, tdir)
+    need(read_json(baseline_path(w)) == files, "the baseline is not the last dry round's (dry-score)")
 
 
 def cmd_dry_score(a):
