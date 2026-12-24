@@ -529,16 +529,21 @@ def rescore(w, row, tdir, role, frames=None, prompt=None):
     return run, reason
 
 
-def record(a, purpose, request, prompt, role, frames=None, **extra):
+def record(a, purpose, request, prompt, role, frames=None, inp=None, **extra):
     """Reads the run's transcript at once, applies the void rules, appends the ledger row. (row, run). An agent id
     without a transcript, or a reply file that is not the transcript's message, is refused before anything is
     written: a slip of the person's is not a stop the script found (17.7.5). The person copies the same run's report
-    again; the agent is never run again for it."""
+    again; the agent is never run again for it. So is an agent started on another of the test's prompts: as a void row
+    here it would count as recorded, and the round it answered would be free for a new agent (17.5.4)."""
     w = a.workdir
     ledger = read_jsonl(ledger_path(w))
     need(all(r["agent_id"] != a.agent_id for r in ledger), "this agent's run is already in the ledger")
     path = transcript(a.transcripts, a.agent_id)
     need(os.path.isfile(path), "no transcript for this agent id")
+    first = first_message(path)
+    if first is not None and first != prompt:
+        started = test_prompts(w, inp).get(sha_text(first))
+        need(started is None, f"this agent was started on the prompt of {started}: record it there")
     with open(a.reply_file, "rb") as f:
         reply = f.read().decode("utf-8")   # not read_text, which turns a CR of the message into LF
     run = read_run(path)
@@ -608,8 +613,21 @@ def reminder_count(w):
 
 
 def request_shas(w):
-    return {sha_text(read_text(p)) for pat in ("writer-request.txt", "writer-retry-request-*.txt",
-                                               "checker-request-*.txt") for p in glob.glob(os.path.join(w, pat))}
+    """{sha256 of the text: file name} of every request to the writer and the checker."""
+    return {sha_text(read_text(p)): os.path.basename(p)
+            for pat in ("writer-request.txt", "writer-retry-request-*.txt", "checker-request-*.txt")
+            for p in glob.glob(os.path.join(w, pat))}
+
+
+def test_prompts(w, inp=None):
+    """{sha256: where a run of it is recorded} of the test's prompts so far, the dry ones not among them. inp: the
+    rebuilt draw of check_inputs, where the caller has it."""
+    out = request_shas(w)
+    if os.path.exists(os.path.join(w, "frames-kept.json")):
+        inp = inp or check_inputs(w)
+        for k in kept_frames(w):
+            out.update((sha_text(p), f"frame {k}, round {r}") for r, p in enumerate(judge_prompts(w, k, inp)))
+    return out
 
 
 # ----------------------------------------------------------------------------- dry runs (17.5.5)
@@ -941,7 +959,7 @@ def cmd_frames_finish(a):
     need(all(s in ("kept", "dropped-code", "dropped-checker", "struck") for s in states.values()),
          "a frame is still waiting or needs a rewrite")
     rows = [r for r in read_jsonl(ledger_path(w)) if r["purpose"] in ("writer", "checker")]
-    account(w, a.transcripts, rows, request_shas(w) | {r["prompt_sha256"] for r in rows})
+    account(w, a.transcripts, rows, set(request_shas(w)) | {r["prompt_sha256"] for r in rows})
     if states[0] != "kept":
         print("null: frame 0 not kept")
         return 4
@@ -1089,17 +1107,18 @@ def cmd_rounds(a):
 def cmd_run(a):
     w = a.workdir
     need(a.attempt in (1, 2) and a.round in range(ROUNDS) and a.run >= 1, "attempt is 1 or 2, round 0-19, run 1 on")
-    inp = check_record(w)
-    check_order(w, a.transcripts, a.frame, inp)
-    rows = judge_rows(w, a.frame)
-    need(not any(r["run"] > a.run for r in rows), f"run {a.run} of frame {a.frame} is closed: a later run has begun")
-    # Another agent in the place of one whose answer is not recorded would be a second try without a deviation.
+    # Another agent in the place of one whose answer is not recorded would be a second try without a deviation. This
+    # comes before anything that can stop: a stop would name the other agent too, and neither could then be recorded.
     waiting = {s["agent_id"] for s in read_jsonl(os.path.join(w, "stops.jsonl"))
                if s["frame"] == a.frame and s["run"] == a.run and s["kind"] == INFRA and s.get("agent_id")}
     waiting -= {r["agent_id"] for r in read_jsonl(ledger_path(w))}
     need(waiting <= {a.agent_id}, f"run {a.run} of frame {a.frame} stopped on agent {', '.join(sorted(waiting))}: "
                                   "record that agent once its cause is put right, or go on only as the next run, "
                                   "under a deviation")
+    inp = check_record(w)
+    check_order(w, a.transcripts, a.frame, inp)
+    rows = judge_rows(w, a.frame)
+    need(not any(r["run"] > a.run for r in rows), f"run {a.run} of frame {a.frame} is closed: a later run has begun")
     if a.run > 1:
         need(any(s["frame"] == a.frame and s["run"] == a.run - 1 and s["kind"] == INFRA
                  for s in read_jsonl(os.path.join(w, "stops.jsonl"))),
@@ -1112,7 +1131,7 @@ def cmd_run(a):
     if a.attempt == 2:
         need(any(r["attempt"] == 1 and r["status"] == "void" for r in same), "attempt 2 only after a void attempt 1")
     row, run = record(a, "judge", f"frame-{a.frame}", judge_prompts(w, a.frame, inp)[a.round], "judge",
-                      frame=a.frame, round=a.round, attempt=a.attempt, run=a.run)
+                      inp=inp, frame=a.frame, round=a.round, attempt=a.attempt, run=a.run)
     if row["status"] == "void":
         print(f"void: {row['reason']}")
         return 3
@@ -1126,8 +1145,7 @@ def cmd_score(a):
     check_order(w, a.transcripts, k, inp)
     kept = kept_frames(w)
     ledger = read_jsonl(ledger_path(w))
-    shas = ({r["prompt_sha256"] for r in ledger} | request_shas(w)
-            | {sha_text(p) for j in kept for p in judge_prompts(w, j, inp)})
+    shas = {r["prompt_sha256"] for r in ledger} | set(test_prompts(w, inp))
     runs = frame_runs(w, a.transcripts, k, inp)
     account(w, a.transcripts, judge_rows(w, k), shas)
     need(a.run in runs, f"run {a.run} of frame {k} has no recorded round")

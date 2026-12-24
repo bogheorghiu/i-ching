@@ -586,14 +586,14 @@ def _():
     c = at("stopped0")
     first = c.stopped()
     set_rule(c, [("threshold", "8")], replace=("threshold",))
-    res = [score(c, 0, 3), rounds(c, 0), judge(c, 0, 2, 1, run=1)]
+    res = [score(c, 0, 3), rounds(c, 0), give(c, judge_args(0, 0), c.lost, "x")]
     rows = c.stopped()
     keys = ("frame", "run", "kind", "cause", "agent_id")
     return each([[r[k] for k in keys] for r in first] == [
         [0, 1, "infrastructure", "transcript lacks the model or the effort", c.lost]],
         all(stops(r, "threshold") for r in res), len(rows) == 3,
         [rows[1][k] for k in keys] == [0, 3, "other", "threshold in section 16 is not what was found", None],
-        rows[2]["agent_id"] == f"a{IDS[0]:05d}", all(r["time"] for r in rows))
+        rows[2]["agent_id"] == c.lost, all(r["time"] for r in rows))
 
 
 # ----------------------------------------------------------------------------- 17.3 topics
@@ -1500,6 +1500,74 @@ def _():
                 refused(again, "already in the ledger"), files(c) == before)
 
 
+def elsewhere(c, args, aid, answer, where):
+    """The refusal of an agent started on another of the test's prompts; nothing may be written."""
+    before = files(c)
+    return (refused(give(c, args, aid, answer), f"started on the prompt of {where}: record it there")
+            and files(c) == before)
+
+
+@case("record: an agent started on another prompt of the test is refused here and recorded under its own")
+def _():
+    c = at("caught")
+    void(judge(c, 1, 0, 2, tools=("Bash",)))
+    aid = transcript(c, prompts(c, 1)[5], GOOD_PICK)
+    other = transcript(c, prompts(c, 0)[3], GOOD_PICK)
+    asked = transcript(c, read(c.w("writer-request.txt")), GOOD_PICK)
+    checked = transcript(c, read(c.w("checker-request-1.txt")), GOOD_PICK)
+    broken = transcript(c, prompts(c, 1)[6], GOOD_PICK, change=lack_effort)
+    return each(elsewhere(c, judge_args(1, 1), aid, GOOD_PICK, "frame 1, round 5"),
+                elsewhere(c, judge_args(1, 0, attempt=2), aid, GOOD_PICK, "frame 1, round 5"),
+                elsewhere(c, judge_args(1, 1), other, GOOD_PICK, "frame 0, round 3"),
+                elsewhere(c, judge_args(1, 1), asked, GOOD_PICK, "writer-request.txt"),
+                elsewhere(c, judge_args(1, 1), checked, GOOD_PICK, "checker-request-1.txt"),
+                elsewhere(c, judge_args(1, 1), broken, GOOD_PICK, "frame 1, round 6"),
+                give(c, judge_args(1, 5), aid, GOOD_PICK) == (0, "valid pick 2\n"))
+
+
+@case("record: the writer's, the checker's and the dry runs' commands refuse an agent of another prompt too")
+def _():
+    c = at("pool")
+    ok(writer(c, "writer-request.txt", js(list(SHORT.values()))))
+    lists(c)
+    retry = transcript(c, read(c.w("writer-retry-request-1.txt")), js([{"frame": 1, "text": FRAMES[1]}]))
+    c2 = at("rounds0")
+    aid = transcript(c2, prompts(c2, 0)[0], GOOD_PICK)
+    return each(elsewhere(c, ["frames", "verdicts", "--request", "checker-request-1.txt"], retry, "x",
+                          "writer-retry-request-1.txt"),
+                elsewhere(c2, ["dry-record", "--role", "judge"], aid, GOOD_PICK, "frame 0, round 0"))
+
+
+@case("record: a miss recorded under another round to free its own cannot be: score stops, or counts that miss")
+def _():
+    c = at("rounds0")
+    miss = js({"pick": pick_for(c, 0, False), "reason": "x"})
+    aid = transcript(c, prompts(c, 0)[0], miss)
+    tried = give(c, judge_args(0, 5), aid, miss)
+    swapped, honest = fork(c), fork(c)
+    play(swapped, 0, range(8))
+    ok(give(honest, judge_args(0, 0), aid, miss))
+    play(honest, 0, range(8), skip=(0,))
+    out = scored(score(honest, 0))
+    return each(refused(tried, "frame 0, round 0"), stops(score(swapped, 0), "not in the ledger exactly once"),
+                out["H"] == "7", out["void first attempts"] == "0")
+
+
+@case("record: a first message that is none of the test's prompts is void, a dry prompt's too")
+def _():
+    c = at("rounds0")
+    out = [void(dorun(c, judge_args(0, r), p, GOOD_PICK), "the first user message is not the prompt")
+           for r, p in enumerate((prompts(c, 0)[0] + " ", "a task of another kind", read(c.w("dry-judge-prompt.txt"))))]
+    return each(*out, [r["status"] for r in c.ledger()[-3:]] == ["void"] * 3)
+
+
+@case("dry-record: a dry run is no prompt of the test, before the draw and after it")
+def _():
+    c, c2 = at("dry"), at("rounds0")
+    return each(*(ok(dry_run(x, role)) == "valid\n" for x in (c, c2) for role in m.ROLES),
+                not {m.sha_text(read(c2.w(n))) for n in m.DRY_FILES.values()} & set(m.test_prompts(c2.W)))
+
+
 @case("record: the reply file is compared as it stands: a carriage return of the message is kept, one added refused")
 def _():
     c = at("rounds0")
@@ -1669,6 +1737,26 @@ def _():
     out = score(c, 0)
     return each(*(stops(e, "effort") for e in early), late[0] == 0, c.ledger()[-20]["agent_id"] == aid, out[0] == 0,
                 scored(out)["H"] == "8")
+
+
+@case("stopped run: with an agent awaited another is refused before anything can stop, so no stop names it")
+def _():
+    c = at("caught")
+    path = c.t([r for r in c.ledger() if r["purpose"] == "judge"][0]["agent_id"])
+    text = read(path)
+    edit_rows(path, lack_effort)
+    aid = transcript(c, prompts(c, 1)[0], GOOD_PICK)
+    first = give(c, judge_args(1, 0), aid, GOOD_PICK)
+    before = files(c)
+    late = transcript(c, prompts(c, 1)[0], GOOD_PICK)
+    second = give(c, judge_args(1, 0), late, GOOD_PICK)
+    same = files(c) == before
+    os.remove(c.t(late))                       # in the test it would stop the score: here only the awaited one counts
+    write(path, text)
+    named = give(c, judge_args(1, 0), aid, GOOD_PICK)
+    play(c, 1, range(8), skip=(0,))
+    return each(stops(first, "effort"), refused(second, f"run 1 of frame 1 stopped on agent {aid}: "), same,
+                [s["agent_id"] for s in c.stopped()] == [aid], named[0] == 0, score(c, 1)[0] == 0)
 
 
 @case("stopped run: a stop of kind other holds nothing up: the same command, put right, is recorded")
