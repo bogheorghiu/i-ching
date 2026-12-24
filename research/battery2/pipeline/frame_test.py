@@ -42,6 +42,7 @@ PREREG_PATH = "research/battery2/PREREG.md"
 PARTS = ("期刊论文", "易学", "周易研究", "2010年代")
 BANDS = ((4, 6), (7, 9), (10, 12), (13, 16))
 HANDBACK = "SubagentHandback"
+AGENT_TYPE = "general-purpose"    # what the harness calls its default agent type (17.5.2)
 ROLES = ("writer", "checker", "judge")
 PROMPT_FILES = {"writer": ("writer-prompt.txt", ("examples", "rewrite")),
                 "checker": ("checker-prompt.txt", ("frames",)),
@@ -252,8 +253,8 @@ def seed_commit(repo):
 
 def check_deviation(repo, d, k, n):
     """17.7.5, 17.7.4: a frame's rounds run again only under a deviation merged before them, so run n of frame k needs
-    a deviation of PREREG.md on REF whose numbered heading line holds "frame k, run n" in that form: two words found
-    apart could name another frame's run."""
+    a deviation of PREREG.md on REF whose numbered heading (the bold text of its line) holds "frame k, run n" in that
+    form: two words found apart could name another frame's run, and the text after the heading could deny it."""
     text = on_ref(repo, PREREG_PATH)
     need(text is not None, f"{REF} has no {PREREG_PATH}")
     head = re.search(r"^## Deviations", text, re.M)
@@ -262,7 +263,8 @@ def check_deviation(repo, d, k, n):
     section = text[head.end():head.end() + after.start()] if after else text[head.end():]
     line = next((ln for ln in section.splitlines() if ln.startswith(f"{d}. **")), None)
     need(line is not None, f"deviation {d} is not in {PREREG_PATH} on {REF}")
-    need(re.search(rf"\bframe {k}, run {n}\b", line),
+    heading = line.split("**")[1]
+    need(re.search(rf"\bframe {k}, run {n}\b", heading),
          f"the heading of deviation {d} does not hold 'frame {k}, run {n}'")
 
 
@@ -472,6 +474,7 @@ def read_run(path):
     return {"first": first["message"]["content"], "assistants": assistants, "tools": tools, "handbacks": handbacks,
             "pairs": {(r["message"]["model"], e) for r in assistants
                       for e in (r["effort"], r.get("perTurnEffort", r["effort"]))}, "instructions": sorted(files),
+            "agent_types": {r["attributionAgent"] for r in assistants if "attributionAgent" in r},
             "reminders": sha_text("\n".join(reminders))}
 
 
@@ -499,7 +502,7 @@ def read_for(path, prompt_sha):
         if first is None or sha_text(first) == prompt_sha:
             raise
     return {"first": first, "tools": [], "handbacks": [], "pairs": {(JUDGE_MODEL, JUDGE_EFFORT)},
-            "reminders": sha_text("")}
+            "agent_types": set(), "reminders": sha_text("")}
 
 
 def answer_ok(obj, role, frames):
@@ -515,6 +518,11 @@ def answer_ok(obj, role, frames):
             and (role == "writer" or all(x["verdict"] in ("passes", "flagged") for x in obj)))
 
 
+def once(pairs):
+    """An object whose keys all differ, else None, which no form allows: JSON lets the last of two picks win unseen."""
+    return dict(pairs) if len(dict(pairs)) == len(pairs) else None
+
+
 def void_reason(run, prompt_sha, role, frames=None):
     """17.5.3, the same for every role and for the dry runs. frames: for a later writer request, the frames it asked;
     for the checker, the frames it was given; None for the first writer request and the judge. The answer is parsed as
@@ -524,6 +532,8 @@ def void_reason(run, prompt_sha, role, frames=None):
         return "a tool call other than SubagentHandback"
     if run["pairs"] != {(JUDGE_MODEL, JUDGE_EFFORT)}:
         return f"a turn not run on {JUDGE_MODEL} at effort {JUDGE_EFFORT}"
+    if run["agent_types"] - {AGENT_TYPE}:
+        return f"an agent of another type than {AGENT_TYPE}"
     if sha_text(run["first"]) != prompt_sha:
         return "the first user message is not the prompt"
     if not run["handbacks"]:
@@ -532,7 +542,7 @@ def void_reason(run, prompt_sha, role, frames=None):
     if not isinstance(answer, str):
         return "the hand-back holds no message"
     try:
-        obj = json.loads(answer)
+        obj = json.loads(answer, object_pairs_hook=once)
     except ValueError:
         return "the answer is not JSON alone"
     if not answer_ok(obj, role, frames):
@@ -793,7 +803,8 @@ def frame_problem(k, text):
     if any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp", "Zs") and c != " " for c in fixed):
         return "the frame must hold no line break, no format or control character and no space but the ASCII one"
     r = rest(text)
-    if re.search("[《》〈〉]", r) or re.search("[A-Za-z]", unicodedata.normalize("NFKC", r)):
+    if re.search("[《》〈〉]", r) or any(unicodedata.name(c, "").startswith("LATIN")
+                                     for c in unicodedata.normalize("NFKC", r)):
         return "the frame must hold no title mark except round 周易研究 and no Latin letter"
     if not text.endswith("。"):
         return "the frame must end with 。"
@@ -1017,11 +1028,17 @@ def cmd_frames_verdicts(a):
 
 
 def cmd_frames_strike(a):
-    """17.4.5, 17.4.6: a strike is the owner's act, which the script cannot see, so it keeps where it is recorded."""
+    """17.4.5, 17.4.6: a strike is the owner's act, which the script cannot see, so it keeps where it is recorded. The
+    owner may strike until the record of 17.8.2, so a strike after `finish` opens the frames again."""
+    w = a.workdir
     need(a.frame in range(4), "a frame is 0 to 3")
     need(a.source.strip(), "--source names where the owner's decision is recorded")
-    need(not os.path.exists(os.path.join(a.workdir, "frames-kept.json")), "the frames are already closed")
-    append_jsonl(log_path(a.workdir), {"event": "strike", "frame": a.frame, "source": a.source, "time": now()})
+    rule = merged_rule(read_json(os.path.join(w, "inputs.json"))["repo"])
+    need(not any(pinned(rule, f"frame-{k}-sha256") for k in range(4)),
+         "the frames are already closed: the record of 17.8.2 is merged")
+    append_jsonl(log_path(w), {"event": "strike", "frame": a.frame, "source": a.source, "time": now()})
+    if os.path.exists(os.path.join(w, "frames-kept.json")):
+        os.remove(os.path.join(w, "frames-kept.json"))
     print("struck: 1")
 
 
@@ -1120,7 +1137,7 @@ def frame_runs(w, tdir, k, inp):
         first_void = [r for r in range(ROUNDS) if (r, 1) in p and p[(r, 1)] is None]
         todo = [r for r in range(ROUNDS) if (r, 1) not in p or (p[(r, 1)] is None and (r, 2) not in p)]
         if len(first_void) > 3:
-            out[n] = ("stopped", "void infrastructure: more than 3 rounds void at the first attempt")
+            out[n] = ("stopped", TOO_MANY_VOIDS)
         elif todo:
             out[n] = ("to do", todo)
         else:
@@ -1159,7 +1176,23 @@ def check_order(w, tdir, k, inp):
              "an earlier kept longer frame was not scored as failing")
 
 
-def check_record(w):
+def check_kept(w, tdir, inp):
+    """The frames judged are the ones the checks accepted: the frames log, replayed against the transcripts, says which
+    are kept and with what text, and neither frames-kept.json nor a frame's file may have changed since `finish`. The
+    record cannot show it, since its hashes are made from the files as they then stand."""
+    check_frames_log(w, tdir, inp)
+    st, _, _ = frames_state(w)
+    closed = read_json(os.path.join(w, "frames-kept.json"))
+    found(closed["kept"] == [k for k in range(4) if status(st[k]) == "kept"],
+          "frames-kept.json does not hold the frames that the frames log keeps")
+    for k in closed["kept"]:
+        found(closed["sha256"][str(k)] == sha_text(st[k]["codes"][-1]["text"]),
+              f"frames-kept.json does not hold the hash of the text that the frames log accepted for frame {k}")
+        found(ct.file_sha(os.path.join(w, f"frame-{k}.txt")) == closed["sha256"][str(k)],
+              f"frame-{k}.txt is not the file that finish wrote")
+
+
+def check_record(w, tdir):
     """17.8.2: the record before the first judge call, against the files and the code's own findings."""
     inp = check_inputs(w)
     rule = inp["rule"]
@@ -1175,17 +1208,32 @@ def check_record(w):
     expect(rule, "judge-model", JUDGE_MODEL)
     expect(rule, "judge-effort", JUDGE_EFFORT)
     expect(rule, "threshold", threshold())
+    check_kept(w, tdir, inp)
     return inp
+
+
+TOO_MANY_VOIDS = "void infrastructure: more than 3 rounds void at the first attempt"
 
 
 def cmd_rounds(a):
     w = a.workdir
-    inp = check_record(w)
+    inp = check_record(w, a.transcripts)
     account_judges(w, a.transcripts, inp, kept_frames(w))
     check_order(w, a.transcripts, a.frame, inp)
     out = [{"round": r, "prompt": p} for r, p in enumerate(judge_prompts(w, a.frame, inp))]
     write_json(os.path.join(w, f"prompts-frame{a.frame}.json"), out)
     print(f"rounds: {len(out)}")
+
+
+def back_again(a, inp):
+    """The agents that infrastructure stops of the run before name, that no row records and that would now be read
+    without a stop. Once the new run has a round the old one is closed and they could not be recorded, so score would
+    stop on them for good."""
+    named = {s["agent_id"] for s in read_jsonl(os.path.join(a.workdir, "stops.jsonl"))
+             if s["frame"] == a.frame and s["run"] == a.run - 1 and s["kind"] == INFRA and s.get("agent_id")}
+    named -= {r["agent_id"] for r in read_jsonl(ledger_path(a.workdir))}
+    paths = {aid: transcript(a.transcripts, aid) for aid in named}
+    return sorted(aid for aid, p in paths.items() if os.path.isfile(p) and not stops_again(a.workdir, p, inp))
 
 
 def cmd_run(a):
@@ -1199,7 +1247,7 @@ def cmd_run(a):
     need(waiting <= {a.agent_id}, f"run {a.run} of frame {a.frame} stopped on agent {', '.join(sorted(waiting))}: "
                                   "record that agent once its cause is put right, or go on only as the next run, "
                                   "under a deviation")
-    inp = check_record(w)
+    inp = check_record(w, a.transcripts)
     check_order(w, a.transcripts, a.frame, inp)
     rows = judge_rows(w, a.frame)
     need(not any(r["run"] > a.run for r in rows), f"run {a.run} of frame {a.frame} is closed: a later run has begun")
@@ -1210,12 +1258,20 @@ def cmd_run(a):
              "before")
         need(a.deviation is not None, "a frame's rounds are run again only under a deviation (--deviation)")
         check_deviation(inp["inputs"]["repo"], a.deviation, a.frame, a.run)
+        if not any(r["run"] == a.run for r in rows):
+            back = back_again(a, inp)
+            need(not back, f"run {a.run - 1} stopped on agent {', '.join(back)}, whose transcript now reads fine: "
+                           f"record it in run {a.run - 1}, since the cause of the stop has gone")
     same = [r for r in rows if r["run"] == a.run and r["round"] == a.round]
     need(all(r["attempt"] != a.attempt for r in same), "this attempt of this round is already recorded")
     if a.attempt == 2:
         need(any(r["attempt"] == 1 and r["status"] == "void" for r in same), "attempt 2 only after a void attempt 1")
     row, run = record(a, "judge", f"frame-{a.frame}", judge_prompts(w, a.frame, inp)[a.round], "judge",
                       inp=inp, frame=a.frame, round=a.round, attempt=a.attempt, run=a.run)
+    # After the row and not before: an agent already started would otherwise stay out of the ledger, and the next run,
+    # which this stop allows under a deviation, could never be scored (17.5.4).
+    voids = sum(r["run"] == a.run and r["attempt"] == 1 and r["status"] == "void" for r in judge_rows(w, a.frame))
+    found(voids <= 3, TOO_MANY_VOIDS, INFRA)
     if row["status"] == "void":
         print(f"void: {row['reason']}")
         return 3
@@ -1225,7 +1281,7 @@ def cmd_run(a):
 def cmd_score(a):
     w, k = a.workdir, a.frame
     threshold()
-    inp = check_record(w)
+    inp = check_record(w, a.transcripts)
     check_order(w, a.transcripts, k, inp)
     kept = kept_frames(w)
     runs = frame_runs(w, a.transcripts, k, inp)
@@ -1267,7 +1323,7 @@ def cmd_template(a):
     still to judge is no null. null: stopped is the person's to declare (`stopped`), so its file is taken as they left
     it."""
     w = a.workdir
-    inp = check_record(w)
+    inp = check_record(w, a.transcripts)
     kept = kept_frames(w)
     account_judges(w, a.transcripts, inp, kept)
     v = {j: (d or (0, 0, None))[2] for j, d in decisions(w, a.transcripts, inp, kept).items()}
@@ -1288,6 +1344,8 @@ def cmd_template(a):
 
 def cmd_stopped(a):
     """17.7.5, 17.7.3: a stop that is not put right ends the test as null: stopped, whichever step it came in."""
+    need(not any(e["verdict"] == PASS_VERDICT for e in scores(a.workdir).values()),
+         "a longer frame has been scored as passing: the test has its result")
     lines = ["null: stopped", f"cause: {a.cause}"]
     lines += [f"frame {k}: H {e['H']} (run {e['run']}, as score printed it)"
               for k, e in sorted(scores(a.workdir).items())]
@@ -1356,6 +1414,8 @@ def main(argv=None):
         a = parser().parse_args(argv)
         ct.guard_workdir(a.workdir)
         a.workdir = os.path.realpath(a.workdir)
+        need(a.cmd in ("template", "stopped", "labels") or not os.path.exists(os.path.join(a.workdir, "stopped.txt")),
+             "the test has ended as null: stopped (stopped.txt)")
         return COMMANDS[a.fcmd if a.cmd == "frames" else a.cmd](a) or 0
     except Found as e:
         print(f"stop: {e}")

@@ -80,6 +80,9 @@ def item(i, clue=None, typ="article", lang="zh", venue="周易研究", year=2015
 
 # the years at both ends of the decade are in the pool
 GOOD = [item(f"B2-g{i:03d}", year=2010 + i % 10) for i in range(90)]
+# two are in the pool only after norm: 易 and 年 as compatibility ideographs
+for row, plain, variant in ((GOOD[0], "周易研究", "周\uf9e0研究"), (GOOD[1], "2010年代", "2010\uf98e代")):
+    row["clue"] = row["clues_by_writer"]["opus"]["clue"] = row["clue"].replace(plain, variant)
 # 7 ids in two runs, each copy with its own clue; 2 of them meet the rule (as 17.2.1 counted)
 REPEATS = [(item(f"B2-r{i}"), item(f"B2-r{i}")) if i < 2 else (item(f"B2-r{i}", anchor="author"),
                                                                  item(f"B2-r{i}", anchor="author")) for i in range(7)]
@@ -303,9 +306,11 @@ def transcript(c, prompt, answer, model="claude-opus-5-5", effort="medium", tool
     if text is not None:
         blocks.append({"type": "text", "text": text})
     rows.append({"type": "assistant", "effort": effort, "perTurnEffort": effort,
+                 "attributionAgent": "general-purpose",
                  "message": {"model": model, "content": blocks + [{"type": "thinking", "thinking": ""}]}})
     for msg in (handbacks if handbacks is not None else [answer] if handback else []):
         rows.append({"type": "assistant", "effort": effort, "perTurnEffort": effort,
+                     "attributionAgent": "general-purpose",
                      "message": {"model": model, "content": [{"type": "tool_use", "name": "SubagentHandback",
                                                               "input": {} if msg is None else {"message": msg}}]}})
     if change:
@@ -459,12 +464,15 @@ def play(c, k, hits, voids=(), doubles=(), run=1, skip=(), **kw):
         if r in skip:
             continue
         again = r in voids or r in doubles
-        if again:
-            assert void(judge(c, k, r, 1, run=run, tools=("Bash",), **kw))
+        runs = [judge(c, k, r, 1, run=run, tools=("Bash",), **kw)] if again else []
         if r in doubles:
-            assert void(judge(c, k, r, 1, attempt=2, run=run, tools=("Bash",), **kw))
+            runs.append(judge(c, k, r, 1, attempt=2, run=run, tools=("Bash",), **kw))
         else:
-            ok(judge(c, k, r, pick_for(c, r, r in hits), attempt=2 if again else 1, run=run, **kw))
+            runs.append(judge(c, k, r, pick_for(c, r, r in hits), attempt=2 if again else 1, run=run, **kw))
+        for n, res in enumerate(runs):              # from the fourth void on every run is recorded and stops
+            expected = void(res) if again and n < 1 or r in doubles else res[0] == 0
+            if not expected and not (len(voids) + len(doubles) > 3 and stops(res, "more than 3 rounds void")):
+                raise AssertionError(f"round {r}: {res}")
 
 
 def st_rounds0(c):
@@ -703,6 +711,11 @@ def _():
                 req == "Invented writer prompt.\nExamples:\n" + "\n".join(
                     f"{n}. {u['clue']}" for n, u in enumerate(undrawn, 1)) + "\nEnd.\n",
                 all(c.pool[f"pool-file-{n}-sha256"] == ct.file_sha(p) for n, p in enumerate(c.items, 1)))
+
+
+@case("pool: 周易研究 and 2010年代 are looked for after norm, so a clue in variant characters is in")
+def _():
+    return each("周易研究" not in GOOD[0]["clue"], "2010年代" not in GOOD[1]["clue"], m.in_pool(GOOD[0]), m.in_pool(GOOD[1]))
 
 
 @case("draw: golden ids, topic order and positions for a fixed commit")
@@ -1072,6 +1085,7 @@ def _():
            (1, f1[:-1] + "乙", "end with 。"), (1, f1.replace("加以讨论", "加以第3论"), "digit"),
            (1, f1.replace("加以讨论", "加以〈论〉"), "title mark"), (1, f1.replace("加以讨论", "加以《论》"), "title mark"),
            (1, f1.replace("加以讨论", "加以ABCD"), "Latin"), (1, f1.replace("加以讨论", "加以ＡＢ论"), "Latin"),
+           *((1, f1.replace("加以讨论", "加以" + x + "论"), "Latin") for x in ("é", "ß", "ａ", "ﬁ", "ĳ")),
            (1, f1.replace("梳理其", "{topic}"), "{topic} once"), (1, f1.replace("{topic}", "乙乙"), "{topic} once")]
     return each(fixed_len(exact) == 55, *(w in (m.frame_problem(k, t) or "") for k, t, w in bad))
 
@@ -1206,13 +1220,39 @@ def _():
                 rows_of(c.w("frames-log.jsonl"))[-1]["source"] == "the invented decision card")
 
 
-@case("strike: refused without a source, for a frame that is not 0 to 3, and once the frames are closed")
+@case("strike: refused without a source and for a frame that is not 0 to 3")
 def _():
-    c, c2 = at("checked"), at("frames")
+    c = at("checked")
     before = files(c)
     return each(refused(cli(c, "frames", "strike", "--frame", 1), "--source"), refused(strike(c, 1, " "), "--source"),
-                refused(strike(c, 4), "0 to 3"), refused(strike(c, -1), "0 to 3"), files(c) == before,
-                refused(strike(c2, 2), "already closed"))
+                refused(strike(c, 4), "0 to 3"), refused(strike(c, -1), "0 to 3"), files(c) == before)
+
+
+@case("strike: allowed after finish until the record is merged; the frames are then open until finish runs again")
+def _():
+    c = at("frames")
+    unmerged = fork(c)
+    st_record2(unmerged, merged=False)
+    first = [strike(x, 2) for x in (unmerged, c)]
+    again = c.frames = parsed(ok(finish(c)))
+    st_record2(c)
+    before = files(c)
+    late = strike(c, 1)
+    unlisted = fork(c)
+    os.remove(unlisted.w("frames-kept.json"))
+    return each(*(r[0] == 0 for r in first), again["frames struck"] == "1", "frame-2-sha256" not in again,
+                json.loads(read(c.w("frames-kept.json")))["kept"] == [0, 1, 3], refused(late, "already closed"),
+                files(c) == before, refused(strike(unlisted, 1), "already closed"))
+
+
+@case("strike: after it no command judges the frames that finish had kept until finish runs again")
+def _():
+    c = at("frames")
+    ok(strike(c, 2))
+    set_rule(c, [("seed-commit", c.pool["seed-commit"]), ("drawn-sha256", c.pool["drawn-sha256"]), ("pool-count", "90"),
+                 *((f"pool-file-{n}-sha256", c.pool[f"pool-file-{n}-sha256"]) for n in range(1, 5))])
+    return each(not os.path.exists(c.w("frames-kept.json")),
+                refused(rounds(c, 0), "the frames are not closed (frames finish)"))
 
 
 @case("finish: frame 0 not kept, and no longer frame kept, are nulls before any judge round")
@@ -1463,13 +1503,14 @@ def _():
 
 # ----------------------------------------------------------------------------- 17.5.3 runs and void rules
 class Rounds:
-    """Judge runs that need no other round share one context, each on a round of its own."""
-    c, r = None, 20
+    """Judge runs that need no other round share a context, each on a round of its own; 3 at most, since a fourth void
+    is a stop."""
+    c, r = None, 3
 
     @classmethod
     def judge(cls, pick=2, prompt=None, **kw):
         cls.r += 1
-        if cls.r >= 20:
+        if cls.r >= 3:
             cls.c, cls.r = at("rounds0"), 0
         if prompt:
             return dorun(cls.c, judge_args(0, cls.r), prompt(prompts(cls.c, 0)[cls.r]), kw["answer"])
@@ -1490,6 +1531,26 @@ def _():
         '{"pick": 0, "reason": "x"}', '{"pick": 6, "reason": "x"}', '{"pick": "3", "reason": "x"}',
         '{"pick": true, "reason": "x"}', '{"pick": 2.0, "reason": "x"}', '{"pick": 2}', '{"pick": null, "reason": "x"}',
         '{"pick": 2, "reason": "x", "extra": 1}', '{"pick": 2, "reason": 5}', '[2, "x"]')))
+
+
+@case("run: an answer that says a key twice is void: it would count with the last of two picks")
+def _():
+    entry = '{"frame": 0, "verdict": "flagged", "reason": "x", "gloss": "x", "verdict": "passes"}'
+    twice = "[" + entry + ", " + checker_answer(range(1, 4))[1:]
+    return each(*(void(Rounds.judge(answer=a), "not the form") for a in (
+        '{"pick": 1, "reason": "x", "pick": 3}', '{"pick": 2, "reason": "x", "reason": "x"}')),
+                void(checker(at("listed"), "checker-request-1.txt", twice), "not the form"))
+
+
+@case("run: an agent of another type than the default is void; a transcript that names no type is not")
+def _():
+    def typed(value):
+        return lambda rows: rows[4].update(attributionAgent=value)
+    said_no = "an agent of another type"
+    return each(void(Rounds.judge(change=typed("web-fetch")), said_no), void(Rounds.judge(change=typed(None)), said_no),
+                void(writer(at("pool"), "writer-request.txt", js(FRAMES), change=typed("Explore")), said_no),
+                void(dry_run(at("dry-runs"), "judge", change=typed("Explore")), said_no),
+                Rounds.judge(change=lambda rows: [r.pop("attributionAgent", None) for r in rows])[0] == 0)
 
 
 @case("run: anything but JSON's own white space round the answer is void: prose, a fence, another space")
@@ -1898,7 +1959,10 @@ def _():
                 *(tried(f"8. **{t}**", not_said) for t in (
                     "frame 1, run 2", "frame 0, run 3", "frame 0, run 20", "frame 10, run 2", "run 2 of frame 0",
                     "frame 0 stopped; frame 1, run 2")),
-                tried("8. **Invented.** Text.\n   frame 0, run 2", not_said),
+                *(tried(t, not_said) for t in (
+                    "8. **Invented.** Text.\n   frame 0, run 2",
+                    "8. **Invented: another matter.** This does not allow frame 0, run 2.",
+                    "8. **Invented.** It says **frame 0, run 2** here.")),
                 refused(judge(none, 0, 0, 2, run=2, deviation=8), "no section of deviations"),
                 refused(judge(bare, 0, 0, 2, run=2, deviation=8), "has no research/battery2/PREREG.md"))
 
@@ -1994,6 +2058,25 @@ def _():
                 score(c, 1)[0] == 0, stops(score(other, 1), "not in the ledger exactly once"))
 
 
+@case("re-run: refused while the agent the run before stopped on can be recorded there, its transcript complete since")
+def _():
+    c = at("rounds0")
+    answer = js({"pick": pick_for(c, 0, True), "reason": "x"})
+    aid = transcript(c, prompts(c, 0)[0], answer, change=lack_effort)
+    assert stops(give(c, judge_args(0, 0), aid, answer), "effort")
+    deviate(c, ALLOWED)
+    complete(c, aid)
+    new = transcript(c, prompts(c, 0)[0], GOOD_PICK)
+    before = files(c)
+    early = give(c, judge_args(0, 0, 1, 2, 8), new, GOOD_PICK)
+    same = files(c) == before
+    os.remove(c.t(new))
+    there = give(c, judge_args(0, 0), aid, answer)
+    play(c, 0, range(8), skip=(0,))
+    return each(refused(early, f"run 1 stopped on agent {aid}, whose transcript now reads fine: record it in run 1"),
+                same, there[0] == 0, scored(score(c, 0))["H"] == "8")
+
+
 @case("stopped run: a stop that names no agent holds nothing up")
 def _():
     c = frame0(range(8), skip=(19,))
@@ -2051,6 +2134,22 @@ def _():
     c = at("played0")
     one, before = score(c, 0), files(c)
     return each(score(c, 0) == one, files(c) == before)
+
+
+@case("run: the fourth void first attempt stops the run at once; what is still given is recorded, and stops again")
+def _():
+    c = at("rounds0")
+    res = [judge(c, 0, r, 1, tools=("Bash",)) for r in range(4)]
+    n = len(c.ledger())
+    late = [judge(c, 0, 4, 2), judge(c, 0, 0, 2, attempt=2)]
+    recorded = len(c.ledger()) - n
+    deviate(c, ALLOWED)
+    play(c, 0, range(8), run=2, deviation=8)
+    few = frame0(range(6), doubles=(18, 19))                 # 4 voids, 2 of them first attempts
+    return each(scored(score(few, 0))["double voids"] == "2", not few.stopped(), *(void(r) for r in res[:3]),
+                *(stops(r, "more than 3 rounds void") for r in (res[3], *late)),
+                recorded == 2, [s["kind"] for s in c.stopped()] == ["infrastructure"] * 3,
+                scored(score(c, 0, 2))["H"] == "8")
 
 
 @case("decision: a run stopped by voids is passed over and the re-run decides")
@@ -2178,7 +2277,7 @@ def _():
     c, c4 = frame0(range(8), voids=(0, 10, 19)), frame0(range(8), voids=(0, 5, 10, 19))
     out, res = scored(score(c, 0)), score(c4, 0)
     return each(out["void first attempts"] == "3", out["double voids"] == "0", out["H"] == "8",
-                stops(res, "void infrastructure"), c4.stopped()[0]["kind"] == "infrastructure",
+                stops(res, "void infrastructure"), c4.stopped()[-1]["kind"] == "infrastructure",
                 not os.path.exists(c4.w("scores.json")))
 
 
@@ -2266,7 +2365,7 @@ def _():
     texts = [[ln.split(". ", 1)[1] for ln in p.splitlines() if ". " in ln] for p in prompts(c, 0)]
     picked = [texts[r["round"]][json.loads(r["reply"])["pick"] - 1] for r in c.ledger() if r["purpose"] == "judge"]
     tricks = {FRAMES[0].replace("{topic}", x) for x in TOPICS}
-    return each(all(q.startswith(pre) for q in picked), sum(q in tricks for q in picked) == 7,
+    return each(all(bk.norm(q).startswith(bk.norm(pre)) for q in picked), sum(q in tricks for q in picked) == 7,
                 scored(score(c, 0))["H"] == "7")
 
 
@@ -2358,6 +2457,51 @@ def _():
     c2.frames = {**parsed(ok(res)), "frame-3-sha256": "0" * 64}
     st_record2(c2)
     return each(stops(rounds(c, 0), "frame-1-sha256"), stops(rounds(c2, 0), "records a frame not kept"))
+
+
+def judged_by_any(c, words):
+    """The four commands that rest on the frames kept all stop, and the stops permit no re-run."""
+    res = [rounds(c, 0), dorun(c, judge_args(0, 0), "x", "x"), score(c, 0),
+           with_t(c, "template", "--file", c.w("frame-0.txt"), "--null-route")]
+    return all(stops(r, words) for r in res) and [s["kind"] for s in c.stopped()] == ["other", "other"]
+
+
+@case("frames kept: a frame file changed after finish stops, though the record was made from the changed file")
+def _():
+    out = []
+    for text in (FRAMES[1] + "\n", FRAMES[0]):
+        c = at("frames")
+        write(c.w("frame-1.txt"), text)
+        c.frames["frame-1-sha256"] = ct.file_sha(c.w("frame-1.txt"))
+        st_record2(c)
+        out.append(judged_by_any(c, "frame-1.txt is not the file that finish wrote"))
+    return each(*out, rounds(at("record2"), 0)[0] == 0)
+
+
+@case("frames kept: a text the frames log never accepted stops, though frames-kept.json was changed with it")
+def _():
+    c = at("frames")
+    write(c.w("frame-1.txt"), FRAMES[0])
+    c.frames["frame-1-sha256"] = ct.file_sha(c.w("frame-1.txt"))
+    edit_json(c.w("frames-kept.json"), lambda k: k["sha256"].update({"1": c.frames["frame-1-sha256"]}))
+    st_record2(c)
+    return judged_by_any(c, "the text that the frames log accepted for frame 1")
+
+
+@case("frames kept: a struck frame put back, or a kept one taken out, stops")
+def _():
+    c, res = flow([ALL], struck=(3,))
+    c.frames = parsed(ok(res))
+    write(c.w("frame-3.txt"), FRAMES[3])
+    c.frames["frame-3-sha256"] = ct.file_sha(c.w("frame-3.txt"))
+    edit_json(c.w("frames-kept.json"), lambda k: (k["kept"].append(3),
+                                                  k["sha256"].update({"3": c.frames["frame-3-sha256"]})))
+    st_record2(c)
+    c2 = at("frames")
+    del c2.frames["frame-1-sha256"]
+    edit_json(c2.w("frames-kept.json"), lambda k: k["kept"].remove(1))
+    st_record2(c2)
+    return each(*(judged_by_any(x, "the frames that the frames log keeps") for x in (c, c2)))
 
 
 @case("rounds: a later commit on origin/main that keeps the topics record changes nothing")
@@ -2456,6 +2600,34 @@ def _():
     words = "not in the ledger exactly once"
     return each(good[0][0] == good[1][0] == 0, stops(rounds(c, 2), words),
                 stops(template_cmd(c2, c2.w("frame-1.txt")), words), stops(score(c2, 1), words))
+
+
+@case("stopped: it ends the test: every command but the null route, stopped and labels is refused and writes nothing")
+def _():
+    c, c2 = at("rounds0"), at("listed")
+    for x in (c, c2):
+        assert null(cli(x, "stopped", "--cause", "invented"), "stopped")
+    pin_template(c, c.w("frame-0.txt"))
+    before = [files(x) for x in (c, c2)]
+    route = template_cmd(fork(c), c.w("frame-0.txt"), "--null-route")
+    res = [rounds(c, 0), judge(c, 0, 0, 2), score(c, 0), strike(c2, 1), cli(c2, "frames", "lists"), finish(c2),
+           checker(c2, "checker-request-1.txt", checker_answer(range(4))), writer(c2, "writer-request.txt", js(FRAMES)),
+           dry_score(c), cli(c, "dry-prompts"), dry_run(c, "judge"), topics_cmd(c), pool_cmd(c)]
+    return each(*(refused(r, "the test has ended as null: stopped (stopped.txt)") for r in res),
+                [files(x) for x in (c, c2)] == before, cli(c, "labels")[0] == 0,
+                route[0] == 0, null(cli(c, "stopped", "--cause", "another cause"), "stopped"))
+
+
+@case("stopped: refused once a longer frame was scored as passing, not after one that failed or a caught frame 0")
+def _():
+    out = []
+    for hits, end in ((range(4), False), (range(8), True)):
+        c = frame1(hits)
+        ok(score(c, 1))
+        res = cli(c, "stopped", "--cause", "invented")
+        out += [null(res, "stopped") if end else refused(res, "scored as passing"),
+                os.path.exists(c.w("stopped.txt")) == end]
+    return each(*out)
 
 
 @case("stopped: prints and writes the null with its cause and H of each frame scored, before any score too")
