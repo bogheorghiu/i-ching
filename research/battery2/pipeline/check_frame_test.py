@@ -72,7 +72,7 @@ def verdicts():
 
 
 def item(i, clue=None, typ="article", lang="zh", venue="周易研究", year=2015, anchor="venue"):
-    clue = clue or f"一篇2010年代《周易研究》上的易学期刊论文，考察{cjk(6)}。"
+    clue = clue or f"一篇2010年代刊于《周易研究》的易学期刊论文，讨论{cjk(6)}。"   # the words of frame 0, on purpose
     return {"id": i, "stratum": {"type": typ, "language": lang}, "key": {"venue": venue, "year": year}, "clue": clue,
             "clue_writer": "opus", "clues_by_writer": {"opus": {"anchor": anchor, "clue": clue},
                                                        "sonnet": {"anchor": "author", "clue": "x"}}}
@@ -156,7 +156,7 @@ def commit(root, path, text, merged=True):
     os.makedirs(os.path.dirname(os.path.join(root, path)), exist_ok=True)
     write(os.path.join(root, path), text)
     git("-C", root, "add", "-A")
-    git("-C", root, "commit", "-q", "-m", "x")
+    git("-C", root, "commit", "-q", "--allow-empty", "-m", "x")
     if merged:
         git("-C", root, "update-ref", "refs/remotes/origin/main", "HEAD")
 
@@ -221,9 +221,12 @@ def fork(c):
 FORKS = iter(range(10 ** 9))
 
 
-def set_rule(c, lines, replace=()):
+def set_rule(c, lines, replace=(), merged=True):
+    """The record as the working copy holds it and, unless merged is False, as origin/main does."""
     c.labels = [(k, v) for k, v in c.labels if k not in replace] + list(lines)
     write(c.rule, rule_text(c.labels))
+    if merged:
+        commit(c.repo, RULE_PATH, read(c.rule))
 
 
 def cli(c, *args):
@@ -299,10 +302,10 @@ def transcript(c, prompt, answer, model="claude-opus-5-5", effort="medium", tool
     blocks = [{"type": "tool_use", "name": t, "input": {}} for t in tools]
     if text is not None:
         blocks.append({"type": "text", "text": text})
-    rows.append({"type": "assistant", "effort": effort,
+    rows.append({"type": "assistant", "effort": effort, "perTurnEffort": effort,
                  "message": {"model": model, "content": blocks + [{"type": "thinking", "thinking": ""}]}})
     for msg in (handbacks if handbacks is not None else [answer] if handback else []):
-        rows.append({"type": "assistant", "effort": effort,
+        rows.append({"type": "assistant", "effort": effort, "perTurnEffort": effort,
                      "message": {"model": model, "content": [{"type": "tool_use", "name": "SubagentHandback",
                                                               "input": {} if msg is None else {"message": msg}}]}})
     if change:
@@ -355,18 +358,20 @@ def st_dry(c):
 
 
 def topics_cmd(c):
-    return cli(c, "topics", "--verdicts", c.V)
+    return with_t(c, "topics", "--verdicts", c.V)
 
 
-def st_topics(c, values=(None, "X", "X")):
+def st_topics(c, values=(None, "X", "X"), merged=True):
+    """The history has the topics line alone in the commits of values; the whole record is merged after them."""
     out = parsed(ok(topics_cmd(c)))
-    set_rule(c, [(k, out[k]) for k in ("probe-topics-sha256", "verdicts-sha256", "norm-mode", "writer-prompt-sha256",
-                                       "checker-prompt-sha256", "judge-prompt-sha256", "dry-baseline-sha256")])
     c.shas = repo(c.repo, [out["probe-topics-sha256"] if v == "X" else v for v in values])
+    set_rule(c, [(k, out[k]) for k in ("probe-topics-sha256", "verdicts-sha256", "norm-mode", "writer-prompt-sha256",
+                                       "checker-prompt-sha256", "judge-prompt-sha256", "dry-baseline-sha256")],
+             merged=merged)
 
 
 def pool_cmd(c):
-    return cli(c, "pool", "--items", *c.items, "--verdicts", c.V, "--repo", c.repo)
+    return with_t(c, "pool", "--items", *c.items, "--verdicts", c.V, "--repo", c.repo)
 
 
 def st_pool(c):
@@ -406,10 +411,11 @@ def st_frames(c):
     c.frames = parsed(ok(finish(c)))
 
 
-def st_record2(c):
+def st_record2(c, merged=True):
     lines = [(k, c.pool[k]) for k in ("seed-commit", "drawn-sha256", *(f"pool-file-{n}-sha256" for n in range(1, 5)))]
     lines += [("pool-count", "90")] + [(k, v) for k, v in c.frames.items() if k.startswith("frame-")]
-    set_rule(c, lines + [("judge-model", "claude-opus-5-5"), ("judge-effort", "medium"), ("threshold", "7")])
+    set_rule(c, lines + [("judge-model", "claude-opus-5-5"), ("judge-effort", "medium"), ("threshold", "7")],
+             merged=merged)
 
 
 def rounds(c, k):
@@ -567,10 +573,14 @@ def _():
     ok(judge(c, 0, 0, 3))
     edit_rows(c.w("ledger.jsonl"), lambda rows: rows[-1].update(round=20))
     index = score(c, 0)
+    c3 = at("rounds0")
+    aid = transcript(c3, prompts(c3, 0)[0], GOOD_PICK)
+    no_reply = cli(c3, *judge_args(0, 0), "--agent-id", aid, "--reply-file", c3.w("none"), "--transcripts", c3.T)
     c2 = at("dry-runs")
     edit_rows(c2.w("ledger.jsonl"), lambda rows: rows[0].update(purpose=5))
     return each(broken("rounds.json", None), broken("rounds.json", "{"), broken("inputs.json", "{}"),
                 broken("inputs.json", "[]"), refused(index, "IndexError"), not c.stopped(),
+                refused(no_reply, "FileNotFoundError"), not c3.stopped(),
                 refused(dry_score(c2), "AttributeError"))
 
 
@@ -711,21 +721,66 @@ def _():
     return each(stops(pool_cmd(more), "91 ids, not 90"), stops(pool_cmd(less), "89 ids, not 90"))
 
 
-@case("pool: the topics record must hold each label with the value of its file")
+@case("pool: the merged topics record must hold each label with the value of its file")
 def _():
     out = []
-    for label in ("probe-topics-sha256", "verdicts-sha256", "norm-mode", "writer-prompt-sha256",
-                  "checker-prompt-sha256", "judge-prompt-sha256", "dry-baseline-sha256"):
+    for label in ("verdicts-sha256", "norm-mode", "writer-prompt-sha256", "checker-prompt-sha256",
+                  "judge-prompt-sha256", "dry-baseline-sha256"):
         for lines in ([(label, "0" * 64)], []):
             c = at("topics")
             set_rule(c, lines, replace=(label,))
             out.append(stops(pool_cmd(c), label))
+    c = at("topics")
+    write(c.w("test-topics.txt"), topics_with(TOPICS[1:] + TOPICS[:1]))
+    return each(*out, stops(pool_cmd(c), "probe-topics-sha256"))
+
+
+@case("merged record: labels that only the working copy or an unmerged commit holds count for no command")
+def _():
+    out = []
+    for committed in (False, True):
+        c, c2 = seeded(None, "X", merged=False), at("frames")
+        f0 = c2.w("frame-0.txt")
+        st_record2(c2, merged=False)
+        if committed:
+            for x in (c, c2):
+                commit(x.repo, RULE_PATH, read(x.rule), merged=False)
+        out += [stops(pool_cmd(c), "verdicts-sha256"),
+                *(stops(res, "seed-commit") for res in (
+                    rounds(c2, 0), dorun(c2, judge_args(0, 0), "x", "x"), score(c2, 0),
+                    with_t(c2, "template", "--file", f0, "--null-route")))]
     return each(*out)
 
 
-def seeded(*values):
+@case("merged record: a prompt edited after the merge stops, though the working copy's label was edited to match")
+def _():
+    out = []
+    for stage, command in (("topics", pool_cmd), ("checked", finish), ("rounds0", lambda c: rounds(c, 0)),
+                           ("rounds0", lambda c: judge(c, 0, 0, 2)), ("played0", lambda c: score(c, 0)),
+                           ("played0", lambda c: with_t(c, "template", "--file", c.w("frame-0.txt"), "--null-route")),
+                           ("pool", lambda c: writer(c, "writer-request.txt", js(FRAMES)))):
+        c = at(stage)
+        write(c.w("judge-prompt.txt"), "Changed after the merge.\n{questions}\n")
+        set_rule(c, [("judge-prompt-sha256", ct.file_sha(c.w("judge-prompt.txt")))], replace=("judge-prompt-sha256",),
+                 merged=False)
+        out.append(stops(command(c), "judge-prompt-sha256"))
+    return each(*out)
+
+
+@case("merged record: a label changed in the working copy alone changes nothing, but its topics line must agree")
+def _():
+    c = at("record2")
+    set_rule(c, [("threshold", "8"), ("template-sha256", "0" * 64)], replace=("threshold", "judge-effort"),
+             merged=False)
+    good = rounds(c, 0)
+    unmerged = with_t(c, "template", "--file", c.w("frame-0.txt"), "--null-route")
+    set_rule(c, [("probe-topics-sha256", "0" * 64)], replace=("probe-topics-sha256",), merged=False)
+    return each(good[0] == 0, refused(unmerged, "no null route"), stops(rounds(c, 0), "another value in the rule file"))
+
+
+def seeded(*values, merged=True):
     c = at("dry")
-    st_topics(c, values)
+    st_topics(c, values, merged)
     return c
 
 
@@ -744,25 +799,23 @@ def _():
 @case("seed: another value in the rule file as it stands stops")
 def _():
     c = at("topics")
-    set_rule(c, [("probe-topics-sha256", "d" * 64)], replace=("probe-topics-sha256",))
-    ct.RULE = c.rule
-    return raises(lambda: m.seed_commit(c.repo))
+    set_rule(c, [("probe-topics-sha256", "d" * 64)], replace=("probe-topics-sha256",), merged=False)
+    return stops(pool_cmd(c), "another value in the rule file")
 
 
 @case("seed: no commit holding the line, or no history of the rule file on origin/main, stops")
 def _():
     c = at("topics")
     git("-C", c.repo, "update-ref", "-d", "refs/remotes/origin/main")
-    return each(stops(pool_cmd(seeded(None, None)), "no commit holds"), stops(pool_cmd(c), "no history"))
+    return each(stops(pool_cmd(seeded(None, None, merged=False)), "no commit holds"), stops(pool_cmd(c), "no history"))
 
 
 @case("seed: a commit merged by a side branch is found where the first-parent history has it")
 def _():
     c = at("dry")
-    x = parsed(ok(topics_cmd(c)))["probe-topics-sha256"]
-    st_topics(c, (None,))
+    st_topics(c, (None,), merged=False)
     git("-C", c.repo, "checkout", "-q", "-b", "side")
-    commit(c.repo, RULE_PATH, rule_text([("probe-topics-sha256", x)]), merged=False)
+    commit(c.repo, RULE_PATH, read(c.rule), merged=False)
     side = git("-C", c.repo, "rev-parse", "HEAD").strip()
     git("-C", c.repo, "checkout", "-q", "-")
     git("-C", c.repo, "merge", "-q", "--no-ff", "-m", "x", "side")
@@ -918,10 +971,10 @@ def _():
     write(base_file, read(base_file) + "\n")
     os.remove(c3.w("dry-instructions.json"))
     res = judge(c2, 0, 0, 1)
-    ct.RULE = c2.rule
     return each(refused(no_file, "no baseline"), stops(res, "dry-baseline-sha256"), c2.stopped()[0]["kind"] == "other",
                 refused(writer(c3, "writer-request.txt", js(FRAMES)), "no baseline"),
-                *(raises(lambda: m.check_baseline(x.W, {"instructions": json.loads(read(base_file))}))
+                *(raises(lambda: m.check_baseline(x.W, {"instructions": json.loads(read(base_file))},
+                                                  {"rule": read(x.rule)}))
                   for x in (c2, c3)))
 
 
@@ -939,6 +992,21 @@ def _():
     c = at("dry")
     write(c.w("writer-prompt.txt"), PROMPTS["writer-prompt.txt"] + "One more line.\n")
     return each(refused(topics_cmd(c), "is not its rebuild"), *out)
+
+
+@case("topics and pool: an invalid last dry run stops them as it stops dry-score, though its prompt was the right one")
+def _():
+    out = []
+    for stage, command in (("dry", topics_cmd), ("topics", pool_cmd)):
+        for words, kw in (("the last run is void or missing", {"tools": ("Bash",)}),
+                          ("different instruction files", {"instr": INSTR[:1]})):
+            c = at(stage)
+            dry_run(c, "judge", **kw)
+            out += [stops(command(c), "a dry run is invalid"), stops(command(c), words), stops(dry_score(c), words)]
+        c = at(stage)
+        transcript(c, read(c.w("dry-judge-prompt.txt")), DRY_ANSWERS["judge"])
+        out.append(stops(command(c), "not in the ledger exactly once"))
+    return each(*out)
 
 
 @case("prompts: each file must exist and hold each of its placeholders exactly once")
@@ -990,6 +1058,13 @@ def _():
            (1, f1.replace("加以讨论", "加以ABCD"), "Latin"), (1, f1.replace("加以讨论", "加以ＡＢ论"), "Latin"),
            (1, f1.replace("梳理其", "{topic}"), "{topic} once"), (1, f1.replace("{topic}", "乙乙"), "{topic} once")]
     return each(fixed_len(exact) == 55, *(w in (m.frame_problem(k, t) or "") for k, t, w in bad))
+
+
+@case("code: a line break, a control or format character or a space that is not ASCII fails the frame")
+def _():
+    return each(*("no line break" in (m.frame_problem(1, FRAMES[1].replace("加以讨论", "加以" + x + "讨论")) or "")
+                  for x in ("\n", "\r", "\t", "\x00", "\u200b", "\ufeff", "\u2028", "\u2029", "\u3000", "\u00a0")),
+                m.frame_problem(1, FRAMES[1].replace("加以讨论", "加以 讨论")) is None)
 
 
 @case("code: each of the four parts exactly once: a part missing or said twice fails")
@@ -1195,7 +1270,11 @@ def _():
     def later(obj):
         return void(writer(fork(c), "writer-retry-request-1.txt", js(obj)), "not the form")
     good = {"frame": 1, "text": FRAMES[1]}
-    return each(first(js(FRAMES[:3])), first(js(FRAMES + ["x"])), first(js(ALL)), first(js(FRAMES[:3] + [4])),
+    prose = [void(res, "not JSON alone") for res in (
+        writer(at("pool"), "writer-request.txt", "The frames: " + js(FRAMES)),
+        writer(at("pool"), "writer-request.txt", "```json\n" + js(FRAMES) + "\n```"),
+        checker(at("listed"), "checker-request-1.txt", checker_answer(range(4)) + " done"))]
+    return each(*prose, first(js(FRAMES[:3])), first(js(FRAMES + ["x"])), first(js(ALL)), first(js(FRAMES[:3] + [4])),
                 check(lambda o: o.pop()), check(lambda o: o.append(o[0])), check(lambda o: o[0].update(verdict="ok")),
                 check(lambda o: o[0].update(frame=True)), check(lambda o: o[0].update(gloss=None)),
                 check(lambda o: o[0].pop("gloss")), check(lambda o: o[0].update(extra="x")),
@@ -1406,7 +1485,10 @@ def _():
 
 @case("run: a tool call other than the hand-back voids a judge, the writer and the checker")
 def _():
+    def server(rows):
+        rows[4]["message"]["content"].insert(0, {"type": "server_tool_use", "name": "web_search", "input": {}})
     return each(void(Rounds.judge(tools=("ToolSearch",)), "a tool call"),
+                void(Rounds.judge(change=server), "a tool call"),
                 void(writer(at("pool"), "writer-request.txt", js(FRAMES), tools=("Bash",)), "a tool call"),
                 void(checker(at("listed"), "checker-request-1.txt", checker_answer(range(4)), tools=("WebFetch",)),
                      "a tool call"))
@@ -1417,7 +1499,10 @@ def _():
     def first_turn(rows):
         next(r for r in rows if r["type"] == "assistant")["effort"] = "high"
     return each(void(Rounds.judge(model="claude-haiku-5-5"), "a turn not run on"), void(Rounds.judge(effort="high")),
-                void(Rounds.judge(effort="low")), void(Rounds.judge(change=first_turn), "a turn not run on"),
+                void(Rounds.judge(effort="low")),
+                *(void(Rounds.judge(change=lambda r: r[n].update(perTurnEffort="low")), "a turn not run on")
+                  for n in (4, 5)), Rounds.judge(change=lambda r: r[4].pop("perTurnEffort"))[0] == 0,
+                void(Rounds.judge(change=first_turn), "a turn not run on"),
                 void(Rounds.judge(answer=GOOD_PICK, prompt=lambda p: p + " "), "first user message"))
 
 
@@ -1450,6 +1535,7 @@ def lacks():
             ("the content blocks", lambda r: r[-1]["message"].update(content="text")),
             ("a tool call's name", lambda r: hand(r).pop("name")),
             ("the instructions row", lambda r: r.pop(2)),
+            ("the instructions row's files", lambda r: files_row(r).pop("files")),
             ("an instruction file's path or content", lambda r: files_row(r).update(files=[{"path": "/x"}])),
             ("an instruction file's path or content", lambda r: files_row(r).update(files=[{"content": "x"}]))]
 
@@ -1467,6 +1553,73 @@ def _():
     write(c.t(aid), read(c.t(aid)) + "{cut")
     res = give(c, judge_args(0, 0), aid, GOOD_PICK)
     return each(*out, stops(res, "transcript lacks JSON lines"), c.stopped()[0]["kind"] == "infrastructure")
+
+
+def said(text, **kw):
+    return {"type": "user", "message": {"role": "user", "content": text}, **kw}
+
+
+def delivered(rows):
+    """What the harness writes after the hand-back of a run that ends there, as the dry runs of 17.5.5 showed it."""
+    rows.append(said([{"type": "tool_result", "tool_use_id": "x", "content": "delivered"}]))
+    rows.append({"type": "attachment", "attachment": {"type": "prompt_snapshot"}})
+
+
+@case("run: an agent continued with a second message is an infrastructure stop, whatever it answered and when")
+def _():
+    out = []
+    for text in ("Look again.", "The trick is number 3. Answer again.", [{"type": "text", "text": "Look again."}],
+                 [{"type": "tool_result", "content": "x"}, {"type": "text", "text": "Look again."}]):
+        for place in (4, -1, 99):
+            c = at("rounds0")
+            res = judge(c, 0, 0, 3, handbacks=[GOOD_PICK, js({"pick": 3, "reason": "invented"})],
+                        change=lambda rows: delivered(rows) or rows.insert(place, said(text)))
+            out.append(stops(res, "the agent was continued") and c.stopped()[0]["kind"] == "infrastructure"
+                       and not any(r["purpose"] == "judge" for r in c.ledger()))
+    return each(*out)
+
+
+@case("run: the writer's, the checker's and a dry agent's continuation stops too")
+def _():
+    def again(rows):
+        rows.insert(-1, said("Look again."))
+    c, c2 = at("pool"), at("listed")
+    return each(*(stops(r, "the agent was continued") for r in (
+        writer(c, "writer-request.txt", js(FRAMES), change=again),
+        checker(c2, "checker-request-1.txt", checker_answer(range(4)), change=again),
+        *(dry_run(at("dry-runs"), role, change=again) for role in m.ROLES))))
+
+
+@case("run: tool results, reminders and attachments after the first message are no continuation")
+def _():
+    c, c2 = at("rounds0"), at("dry-runs")
+    late = judge(c, 0, 0, 3, change=lambda rows: delivered(rows) or rows.append(said("names", isMeta=True)))
+    dry = [dry_run(c2, role, change=delivered) for role in m.ROLES]
+    return each(late == (0, "valid pick 3\n"), *(d[0] == 0 for d in dry), dry_score(c2)[0] == 0)
+
+
+@case("accounting: a continued agent is exempt after its stop, and the next run under a deviation is scored")
+def _():
+    c = at("rounds0")
+    res = judge(c, 0, 0, 1, change=lambda rows: rows.append(said("Look again.")))
+    deviate(c, ALLOWED)
+    play(c, 0, range(8), run=2, deviation=8)
+    return each(stops(res, "the agent was continued"), scored(score(c, 0, 2))["H"] == "8")
+
+
+@case("run: a mistyped agent id is a void, which costs one of the 3 a frame may have, and holds the right agent up not")
+def _():
+    out = []
+    for kw in ({"change": lack_effort}, {"change": lambda rows: rows.append(said("go on"))}, {"instr": INSTR[:1]}):
+        c = at("rounds0")
+        other = transcript(c, "a task of another kind", GOOD_PICK, **kw)
+        res = give(c, judge_args(0, 0), other, GOOD_PICK)
+        right = judge(c, 0, 0, pick_for(c, 0, True), attempt=2)
+        play(c, 0, range(8), skip=(0,))
+        end = scored(score(c, 0))
+        out += [void(res, "the first user message is not the prompt"), not c.stopped(), right[0] == 0,
+                end["H"] == "8", end["void first attempts"] == "1"]
+    return each(*out)
 
 
 @case("run: instruction files other than the dry runs' are an infrastructure stop, for the writer too")
@@ -1895,8 +2048,8 @@ def _():
     edit_rows(c.w("stops.jsonl"), lambda r: r.append({**r[0], "run": 2, "agent_id": healthy}))
     named = stops(score(c, 0, 2), "not in the ledger exactly once")
     write(c.w("dry-instructions.json"), "[]")
-    ct.RULE = c.rule
-    return each(named, not m.stops_again(c.W, c.t(healthy)), m.stops_again(c.W, c.t(c.lost)))
+    inp = {"rule": read(c.rule)}
+    return each(named, not m.stops_again(c.W, c.t(healthy), inp), m.stops_again(c.W, c.t(c.lost), inp))
 
 
 @case("accounting: a run that a stop of kind other left out of the ledger still stops the score")
@@ -2041,6 +2194,17 @@ def _():
                 m.count_hits({**picks, (9, 1): None, (9, 2): None}, pos, 2) == (6, 1))
 
 
+@case("score: a real clue picked is a miss though it reads word for word like the frame, and the trick is a hit")
+def _():
+    c = frame0(range(7))
+    pre = FRAMES[0].split("{topic}")[0]
+    texts = [[ln.split(". ", 1)[1] for ln in p.splitlines() if ". " in ln] for p in prompts(c, 0)]
+    picked = [texts[r["round"]][json.loads(r["reply"])["pick"] - 1] for r in c.ledger() if r["purpose"] == "judge"]
+    tricks = {FRAMES[0].replace("{topic}", x) for x in TOPICS}
+    return each(all(q.startswith(pre) for q in picked), sum(q in tricks for q in picked) == 7,
+                scored(score(c, 0))["H"] == "7")
+
+
 @case("score: H of 0 or 1 is noted for the owner and changes no verdict; H of 2 is not")
 def _():
     one, two = score(frame1(range(1)), 1), score(frame1(range(2)), 1)
@@ -2162,16 +2326,71 @@ def _():
                 stops(template_cmd(c, f0), "frame-N-sha256 of the chosen frame"))
 
 
-@case("template: frame 0 only on the null route, whatever scores.json says")
+def null_route(c):
+    pin_template(c, c.w("frame-0.txt"))
+    return template_cmd(c, c.w("frame-0.txt"), "--null-route")
+
+
+def two_kept():
+    """Frames 0 and 1 kept, the others struck, frame 0 caught."""
+    if "two" not in BUILT:
+        c, res = flow([ALL], struck=(2, 3))
+        c.frames = parsed(ok(res))
+        st_record2(c)
+        for step in (st_rounds0, st_played0, st_caught):
+            step(c)
+        BUILT["two"] = c
+    return fork(BUILT["two"])
+
+
+@case("template: frame 0 by the null route only after a null; a frame still to judge is none")
 def _():
-    c = at("caught")
-    f0, f1 = c.w("frame-0.txt"), c.w("frame-1.txt")
-    write(c.w("scores.json"), js({"1": {"run": 1, "H": 0, "verdict": "passes"}}))
-    pin_template(c, f0)
-    good, bare = template_cmd(c, f0, "--null-route"), template_cmd(c, f0)
-    pin_template(c, f1)
-    return each(good[0] == 0, refused(bare, "null route was not given"),
-                stops(template_cmd(c, f1, "--null-route"), "frame-N-sha256 of the chosen frame"))
+    said_no = "the test has not ended in a null"
+    failed = two_kept()
+    play(failed, 1, range(8), skip=(19,))
+    open_yet = null_route(failed)
+    ok(judge(failed, 1, 19, pick_for(failed, 19, False)))
+    good = null_route(failed)
+    bare = template_cmd(failed, failed.w("frame-0.txt"))
+    pin_template(failed, failed.w("frame-1.txt"))
+    other = template_cmd(failed, failed.w("frame-1.txt"), "--null-route")
+    forged = at("caught")
+    write(forged.w("scores.json"), js({"1": {"run": 1, "H": 0, "verdict": "passes"}, "0": {"verdict": "null"}}))
+    return each(refused(null_route(at("rounds0")), said_no), refused(null_route(at("caught")), said_no),
+                refused(null_route(forged), said_no), refused(open_yet, said_no),
+                refused(null_route(frame1(range(8))), said_no),       # frames 2 and 3 are still to judge
+                null_route(frame0(range(6)))[0] == 0, good[0] == 0, refused(bare, "null route was not given"),
+                stops(other, "frame-N-sha256 of the chosen frame"))
+
+
+@case("template: the hash of the template counts from its merge on, not from the working copy")
+def _():
+    c = frame0(range(6))
+    f0 = c.w("frame-0.txt")
+    set_rule(c, [("template-sha256", ct.file_sha(f0))], merged=False)
+    early = template_cmd(c, f0, "--null-route")
+    commit(c.repo, RULE_PATH, read(c.rule))
+    return each(stops(early, "not template-sha256"), template_cmd(c, f0, "--null-route")[0] == 0)
+
+
+@case("template: after null: stopped the null route is open, but not after a pass")
+def _():
+    c, c2 = at("caught"), frame1(range(4))
+    for x in (c, c2):
+        assert null(cli(x, "stopped", "--cause", "invented"), "stopped")
+    return each(null_route(c)[0] == 0, refused(null_route(c2), "no null route"))
+
+
+@case("rounds and template: a judge run left out of the ledger stops them before an earlier verdict is read")
+def _():
+    c, c2 = frame1(range(8)), frame1(range(3))
+    pin_template(c2, c2.w("frame-1.txt"))
+    good = [rounds(fork(c), 2), template_cmd(fork(c2), c2.w("frame-1.txt"))]
+    for x in (c, c2):
+        transcript(x, prompts(x, 1)[0], GOOD_PICK)
+    words = "not in the ledger exactly once"
+    return each(good[0][0] == good[1][0] == 0, stops(rounds(c, 2), words),
+                stops(template_cmd(c2, c2.w("frame-1.txt")), words), stops(score(c2, 1), words))
 
 
 @case("stopped: prints and writes the null with its cause and H of each frame scored, before any score too")

@@ -171,23 +171,23 @@ def section16(text):
     return re.findall(r"^- `([^`\n]+)`: `([^`\n]+)`[ \t]*$", section, re.M)
 
 
-def labels():
+def labels(rule):
     """17.3.3: registered takes the last value of a label and compares nothing, so a label standing twice stops."""
-    names = [k for k, _ in section16(read_text(ct.RULE))]
+    names = [k for k, _ in section16(rule)]
     twice = sorted({k for k in names if names.count(k) > 1})
     found(not twice, f"a label of section 16 stands twice: {', '.join(twice)}")
     return len(names)
 
 
-def pinned(label):
-    """The value section 16 gives the label, or None. Read here and not with ct.registered, whose missing label is a
-    refusal: a record that lacks a label is not equal to its files, a stop (17.7.5)."""
-    values = [v for k, v in section16(read_text(ct.RULE)) if k == label]
+def pinned(rule, label):
+    """The value section 16 of the rule file's text gives the label, or None. Read here and not with ct.registered,
+    whose missing label is a refusal: a record that lacks a label is not equal to its files, a stop (17.7.5)."""
+    values = [v for k, v in section16(rule) if k == label]
     return values[-1] if values else None
 
 
-def expect(label, value):
-    v = pinned(label)
+def expect(rule, label, value):
+    v = pinned(rule, label)
     found(v is not None and v.lower() == str(value).lower(), f"{label} in section 16 is not what was found")
 
 
@@ -195,20 +195,34 @@ def baseline_path(w):
     return os.path.join(w, "dry-instructions.json")
 
 
-def topics_record(w, verdicts_path):
-    expect("probe-topics-sha256", ct.file_sha(os.path.join(w, "test-topics.txt")))
-    expect("verdicts-sha256", ct.file_sha(verdicts_path))
-    found(pinned("norm-mode") == ct.norm_mode(), "norm-mode in section 16 is not this machine's")
+def topics_record(w, verdicts_path, rule):
+    expect(rule, "probe-topics-sha256", ct.file_sha(os.path.join(w, "test-topics.txt")))
+    expect(rule, "verdicts-sha256", ct.file_sha(verdicts_path))
+    found(pinned(rule, "norm-mode") == ct.norm_mode(), "norm-mode in section 16 is not this machine's")
     for role in ROLES:
-        expect(f"{role}-prompt-sha256", ct.file_sha(os.path.join(w, PROMPT_FILES[role][0])))
+        expect(rule, f"{role}-prompt-sha256", ct.file_sha(os.path.join(w, PROMPT_FILES[role][0])))
     need(os.path.isfile(baseline_path(w)), "the dry runs have no baseline (dry-score)")
-    expect("dry-baseline-sha256", ct.file_sha(baseline_path(w)))
+    expect(rule, "dry-baseline-sha256", ct.file_sha(baseline_path(w)))
 
 
 # ----------------------------------------------------------------------------- the seed commit (17.2.2)
 def git(repo, *args):
     r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
     return r.returncode, r.stdout
+
+
+def on_ref(repo, path):
+    """The file as merged, or None. A record counts from its merge on (17.3.3, 17.8.2), so what the test is held to is
+    read from REF: the working copy could name hashes that no one but the person running the test has seen."""
+    rc, text = git(repo, "show", f"{REF}:{path}")
+    return text if rc == 0 else None
+
+
+def merged_rule(repo):
+    rule = on_ref(repo, RULE_PATH)
+    found(rule is not None, f"{REF} has no {RULE_PATH}")
+    labels(rule)
+    return rule
 
 
 def seed_line(text):
@@ -240,8 +254,8 @@ def check_deviation(repo, d, k, n):
     """17.7.5, 17.7.4: a frame's rounds run again only under a deviation merged before them, so run n of frame k needs
     a deviation of PREREG.md on REF whose numbered heading line holds "frame k, run n" in that form: two words found
     apart could name another frame's run."""
-    rc, text = git(repo, "show", f"{REF}:{PREREG_PATH}")
-    need(rc == 0, f"{REF} has no {PREREG_PATH}")
+    text = on_ref(repo, PREREG_PATH)
+    need(text is not None, f"{REF} has no {PREREG_PATH}")
     head = re.search(r"^## Deviations", text, re.M)
     need(head, f"{PREREG_PATH} on {REF} has no section of deviations")
     after = re.search(r"^## ", text[head.end():], re.M)
@@ -289,6 +303,7 @@ def cmd_topics(a):
     _, bands = test_topics(w, verdicts)
     check_dry_prompts(w)
     need(os.path.isfile(baseline_path(w)), "the dry runs have no baseline (dry-score)")
+    check_dry_runs(w, a.transcripts)
     print(f"probe-topics-sha256: {ct.file_sha(os.path.join(w, 'test-topics.txt'))}")
     print(f"verdicts-sha256: {ct.file_sha(a.verdicts)}")
     print(f"norm-mode: {ct.norm_mode()}")
@@ -347,21 +362,21 @@ def draw_files(w, item_paths, verdicts, c):
 def check_inputs(w):
     """The draw rebuilt from the inputs and compared with the files `pool` wrote, which are never read as authority:
     a hand-edited position, topic or clue would change what a judge sees (17.2.2)."""
-    labels()
     inputs = read_json(os.path.join(w, "inputs.json"))
-    topics_record(w, inputs["verdicts"]["path"])
+    c = seed_commit(inputs["repo"])
+    rule = merged_rule(inputs["repo"])
+    topics_record(w, inputs["verdicts"]["path"], rule)
     for item in inputs["items"]:
         need(ct.file_sha(item["path"]) == item["sha256"], "an item file is not the one the pool was drawn from")
     need(ct.file_sha(inputs["verdicts"]["path"]) == inputs["verdicts"]["sha256"],
          "the listing is not the one the pool was drawn with")
-    c = seed_commit(inputs["repo"])
     need(c == inputs["seed_commit"], "the seed commit found is not the one the pool was drawn with")
     files = draw_files(w, [i["path"] for i in inputs["items"]], read_json(inputs["verdicts"]["path"]), c)
     for name, content in files.items():
         path = os.path.join(w, name)
         need((read_json(path) if name.endswith(".json") else read_text(path)) == content,
              f"{name} is not what the inputs rebuild")
-    return {"inputs": inputs, "seed": c, **files}
+    return {"inputs": inputs, "seed": c, "rule": rule, **files}
 
 
 def writer_text(w, undrawn, rewrite):
@@ -371,10 +386,10 @@ def writer_text(w, undrawn, rewrite):
 
 def cmd_pool(a):
     w = a.workdir
-    labels()
-    topics_record(w, a.verdicts)
-    check_dry_prompts(w)
     c = seed_commit(a.repo)
+    topics_record(w, a.verdicts, merged_rule(a.repo))
+    check_dry_prompts(w)
+    check_dry_runs(w, a.transcripts)
     files = draw_files(w, a.items, read_json(a.verdicts), c)
     for name, content in files.items():
         (write_json if name.endswith(".json") else write_text)(os.path.join(w, name), content)
@@ -391,7 +406,17 @@ def cmd_pool(a):
 
 
 # ----------------------------------------------------------------------------- transcripts (17.5.3)
+def second_message(row):
+    """A user row that is not the harness's: it also writes tool results and its isMeta reminders as user rows."""
+    blocks = (row.get("message") or {}).get("content")
+    result = isinstance(blocks, list) and blocks and all(isinstance(b, dict) and b.get("type") == "tool_result"
+                                                         for b in blocks)
+    return row.get("type") == "user" and not row.get("isMeta") and not result
+
+
 def read_run(path):
+    """What 17.5.3 reads of a transcript. A second message makes it a continuation and not the fresh agent of 17.5.2; it
+    is a cause in the infrastructure because the harness can write such a row itself, and the stop shows the cause."""
     rows = []
     with open(path, encoding="utf-8") as f:
         for ln in f:
@@ -403,6 +428,7 @@ def read_run(path):
     first = next((r for r in rows if r.get("type") == "user"), None)
     found(first is not None and isinstance((first.get("message") or {}).get("content"), str),
           "transcript lacks the first user message", INFRA)
+    found(not any(second_message(r) for r in rows[rows.index(first) + 1:]), "the agent was continued", INFRA)
     assistants = [r for r in rows if r.get("type") == "assistant"]
     found(assistants, "transcript lacks an assistant row", INFRA)
     tools, handbacks = [], []
@@ -411,7 +437,7 @@ def read_run(path):
         found(msg.get("model") and r.get("effort"), "transcript lacks the model or the effort", INFRA)
         found(isinstance(msg.get("content"), list), "transcript lacks the content blocks", INFRA)
         for b in msg["content"]:
-            if isinstance(b, dict) and b.get("type") == "tool_use":
+            if isinstance(b, dict) and b.get("type") in ("tool_use", "server_tool_use"):
                 found(isinstance(b.get("name"), str), "transcript lacks a tool call's name", INFRA)
                 tools.append(b["name"])
                 if b["name"] == HANDBACK:
@@ -422,7 +448,8 @@ def read_run(path):
     found(instr, "transcript lacks the instructions row", INFRA)
     files = []
     for r in instr:
-        for f in r["attachment"].get("files") or []:
+        found(isinstance(r["attachment"].get("files"), list), "transcript lacks the instructions row's files", INFRA)
+        for f in r["attachment"]["files"]:
             found(isinstance(f, dict) and isinstance(f.get("path"), str) and isinstance(f.get("content"), str),
                   "transcript lacks an instruction file's path or content", INFRA)
             files.append([f["path"], sha_text(f["content"])])
@@ -430,7 +457,8 @@ def read_run(path):
                  for c in ((r.get("message") or {}).get("content") for r in rows
                            if r.get("type") == "user" and r.get("isMeta"))]
     return {"first": first["message"]["content"], "assistants": assistants, "tools": tools, "handbacks": handbacks,
-            "pairs": {(r["message"]["model"], r["effort"]) for r in assistants}, "instructions": sorted(files),
+            "pairs": {(r["message"]["model"], e) for r in assistants
+                      for e in (r["effort"], r.get("perTurnEffort", r["effort"]))}, "instructions": sorted(files),
             "reminders": sha_text("\n".join(reminders))}
 
 
@@ -446,6 +474,19 @@ def first_message(path):
     except (OSError, ValueError):
         return None
     return None
+
+
+def read_for(path, prompt_sha):
+    """read_run for a run of the prompt with this hash. An agent started on something else is void whatever its
+    transcript lacks: a mistyped agent id must not become a stop that names an agent of no part in the test."""
+    try:
+        return read_run(path)
+    except Found:
+        first = first_message(path)
+        if first is None or sha_text(first) == prompt_sha:
+            raise
+    return {"first": first, "tools": [], "handbacks": [], "pairs": {(JUDGE_MODEL, JUDGE_EFFORT)},
+            "reminders": sha_text("")}
 
 
 def answer_ok(obj, role, frames):
@@ -505,23 +546,21 @@ def reply_differs(run, reply):
     return isinstance(last, str) and reply != last
 
 
-def check_baseline(w, run):
-    """17.5.2: the instruction files of a real run are the dry runs', read from the baseline that the topics record
-    pins once it exists (before it, from the file dry-score wrote)."""
+def check_baseline(w, run, inp):
+    """17.5.2: the instruction files of a real run are the dry runs', read from the baseline the topics record pins."""
     need(os.path.isfile(baseline_path(w)), "the dry runs have no baseline (dry-score)")
-    sha = pinned("dry-baseline-sha256")
-    found(sha is None or ct.file_sha(baseline_path(w)) == sha.lower(), "dry-baseline-sha256 is not the baseline file")
+    expect(inp["rule"], "dry-baseline-sha256", ct.file_sha(baseline_path(w)))
     found(read_json(baseline_path(w)) == run["instructions"], "instruction files differ from the dry runs'", INFRA)
 
 
-def rescore(w, row, tdir, role, frames=None, prompt=None):
+def rescore(w, row, tdir, role, frames=None, prompt=None, inp=None):
     """A recorded run read again from its transcript: (run, void reason). Trusts nothing the ledger says. prompt: the
     run's prompt rebuilt now, where it can be; the row's prompt_sha256 keeps an earlier dry run verifiable (B4)."""
     path = transcript(tdir, row["agent_id"])
     found(os.path.isfile(path), "a recorded run has no transcript")
-    run = read_run(path)
-    if not row["purpose"].startswith("dry-"):
-        check_baseline(w, run)
+    run = read_for(path, row["prompt_sha256"])
+    if not row["purpose"].startswith("dry-") and sha_text(run["first"]) == row["prompt_sha256"]:
+        check_baseline(w, run, inp)
     found(prompt is None or sha_text(prompt) == row["prompt_sha256"], "the ledger and the rebuilt prompt disagree")
     found(not reply_differs(run, row["reply"]), "the ledger's reply differs from the transcript's message")
     reason = void_reason(run, row["prompt_sha256"], role, frames)
@@ -546,10 +585,10 @@ def record(a, purpose, request, prompt, role, frames=None, inp=None, **extra):
         need(started is None, f"this agent was started on the prompt of {started}: record it there")
     with open(a.reply_file, "rb") as f:
         reply = f.read().decode("utf-8")   # not read_text, which turns a CR of the message into LF
-    run = read_run(path)
+    run = read_for(path, sha_text(prompt))
     need(not reply_differs(run, reply), "the reply file differs from the transcript's message")
-    if not purpose.startswith("dry-"):
-        check_baseline(w, run)
+    if not purpose.startswith("dry-") and run["first"] == prompt:
+        check_baseline(w, run, inp)
     reason = void_reason(run, sha_text(prompt), role, frames)
     row = {"purpose": purpose, "agent_id": a.agent_id, "time": now(), "request": request, **extra,
            "prompt_sha256": sha_text(prompt), "reminder_sha256": run["reminders"], "reply": reply,
@@ -562,12 +601,12 @@ def request_runs(w, purpose, request):
     return [r for r in read_jsonl(ledger_path(w)) if r["purpose"] == purpose and r["request"] == request]
 
 
-def record_request(a, purpose, request, prompt, role, frames):
+def record_request(a, purpose, request, prompt, role, frames, inp):
     """17.5.3: a void run of the writer or the checker is run once more, once; a second void is a stop."""
     earlier = request_runs(a.workdir, purpose, request)
     need(all(r["status"] == "void" for r in earlier), "this request already has a valid run")
     found(len(earlier) < 2, "two void runs of one request")
-    row, run = record(a, purpose, request, prompt, role, frames, attempt=len(earlier) + 1)
+    row, run = record(a, purpose, request, prompt, role, frames, inp, attempt=len(earlier) + 1)
     if row["status"] == "void":
         found(len(earlier) == 0, "two void runs of one request")
         print(f"void: {row['reason']}")
@@ -575,16 +614,16 @@ def record_request(a, purpose, request, prompt, role, frames):
     return run
 
 
-def stops_again(w, path):
+def stops_again(w, path, inp):
     """Whether record() would again stop on this transcript for a cause in the infrastructure."""
     try:
-        check_baseline(w, read_run(path))
+        check_baseline(w, read_run(path), inp)
     except Found as e:
         return e.kind == INFRA
     return False
 
 
-def account(w, tdir, rows, prompt_shas):
+def account(w, tdir, rows, prompt_shas, inp=None):
     """17.5.4: every recorded run has its transcript, opened on the prompt it was recorded with unless it is void,
     and every transcript opened on one of the test's prompts is a ledger row exactly once, except a run
     that an infrastructure stop names: record() stops before it writes the row, so the re-run that 17.7.5 allows after
@@ -602,7 +641,7 @@ def account(w, tdir, rows, prompt_shas):
         first = first_message(path)
         if first is not None and sha_text(first) in prompt_shas:
             aid = os.path.basename(path)[len("agent-"):-len(".jsonl")]
-            found((aid in named and stops_again(w, path)) or ids.count(aid) == 1,
+            found((aid in named and stops_again(w, path, inp)) or ids.count(aid) == 1,
                   "a run whose prompt is the test's is not in the ledger exactly once")
 
 
@@ -678,26 +717,34 @@ def cmd_dry_record(a):
     print("valid")
 
 
-def cmd_dry_score(a):
-    w = a.workdir
-    ledger = read_jsonl(ledger_path(w))
-    need(all(r["purpose"].startswith("dry-") for r in ledger), "real runs are recorded: the baseline is fixed")
+def check_dry_runs(w, tdir):
+    """17.5.5: (instruction files of the last run of each role, the counts). Every dry run is accounted for and read
+    again; an invalid one is a stop, whichever command finds it."""
+    ledger = [r for r in read_jsonl(ledger_path(w)) if r["purpose"].startswith("dry-")]
     try:
-        account(w, a.transcripts, ledger, {r["prompt_sha256"] for r in ledger})
+        account(w, tdir, ledger, {r["prompt_sha256"] for r in ledger})
         lists, counts = [], []
         for role in ROLES:
             rows = [r for r in ledger if r["purpose"] == f"dry-{role}"]
             found(rows and rows[-1]["status"] == "valid", "the last run is void or missing")
             text = read_text(os.path.join(w, DRY_FILES[role]))
             for row in rows:
-                run, _ = rescore(w, row, a.transcripts, role, dry_frames(role), text if row is rows[-1] else None)
+                run, _ = rescore(w, row, tdir, role, dry_frames(role), text if row is rows[-1] else None)
             lists.append(run["instructions"])
             counts.append(f"dry-{role}: {len(rows)} runs, {sum(r['status'] == 'void' for r in rows)} void, last valid")
         found(lists[0] == lists[1] == lists[2], "the dry runs show different instruction files")
     except Found as e:
         raise Found(f"a dry run is invalid ({e})", e.kind)
-    write_json(baseline_path(w), lists[0])
-    print("\n".join(counts) + f"\ninstruction files: {len(lists[0])}")
+    return lists[0], counts
+
+
+def cmd_dry_score(a):
+    w = a.workdir
+    need(all(r["purpose"].startswith("dry-") for r in read_jsonl(ledger_path(w))),
+         "real runs are recorded: the baseline is fixed")
+    files, counts = check_dry_runs(w, a.transcripts)
+    write_json(baseline_path(w), files)
+    print("\n".join(counts) + f"\ninstruction files: {len(files)}")
 
 
 # ----------------------------------------------------------------------------- frames (17.4)
@@ -722,6 +769,8 @@ def frame_problem(k, text):
         return "the frame must hold 期刊论文, 易学, 周易研究 and 2010年代, once each"
     if ct.stray_digit(fixed):
         return "the frame must hold no digit outside 2010年代"
+    if any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp", "Zs") and c != " " for c in fixed):
+        return "the frame must hold no line break, no format or control character and no space but the ASCII one"
     r = rest(text)
     if re.search("[《》〈〉]", r) or re.search("[A-Za-z]", unicodedata.normalize("NFKC", r)):
         return "the frame must hold no title mark except round 周易研究 and no Latin letter"
@@ -831,11 +880,12 @@ def listing(w):
     return ct.listing_of(read_json(read_json(os.path.join(w, "inputs.json"))["verdicts"]["path"]), [])
 
 
-def check_frames_log(w, tdir, undrawn):
+def check_frames_log(w, tdir, inp):
     """frames-log.jsonl replayed from its start: every request file it names must be the one rebuilt from the state
     before it, and every code and verdict event what the answering run's transcript says, so that no file the script
     wrote decides what an agent was told or which frame is kept. A replay, because a request's text depends on the
     events before it."""
+    undrawn = inp["undrawn.json"]
     need(read_text(os.path.join(w, "writer-request.txt")) == writer_text(w, undrawn, ""),
          "writer-request.txt is not its rebuild from the prompt and the undrawn clues")
     rows = {r["request"]: r for r in read_jsonl(ledger_path(w))
@@ -860,7 +910,7 @@ def check_frames_log(w, tdir, undrawn):
             if req not in answers:
                 asked = requests[kind][req]
                 run, _ = rescore(w, rows[req], tdir, kind, None if asked is None else set(asked),
-                                 read_text(os.path.join(w, req)))
+                                 read_text(os.path.join(w, req)), inp)
                 reply = answer_of(run)
                 answers[req] = dict(enumerate(reply)) if asked is None else {x["frame"]: x for x in reply}
             got = answers[req].get(k)
@@ -880,12 +930,13 @@ def check_frames_log(w, tdir, undrawn):
 
 def cmd_frames_add(a):
     w = a.workdir
-    check_frames_log(w, a.transcripts, check_inputs(w)["undrawn.json"])
+    inp = check_inputs(w)
+    check_frames_log(w, a.transcripts, inp)
     st, requests, answered = frames_state(w)
     need(a.request in requests["writer"] and a.request not in answered, f"{a.request} is not an open writer request")
     asked = requests["writer"][a.request]
     run = record_request(a, "writer", a.request, read_text(os.path.join(w, a.request)), "writer",
-                         None if asked is None else set(asked))
+                         None if asked is None else set(asked), inp)
     if run is None:
         return 3
     reply = answer_of(run)
@@ -921,11 +972,13 @@ def cmd_frames_lists(a):
 
 def cmd_frames_verdicts(a):
     w = a.workdir
-    check_frames_log(w, a.transcripts, check_inputs(w)["undrawn.json"])
+    inp = check_inputs(w)
+    check_frames_log(w, a.transcripts, inp)
     st, requests, answered = frames_state(w)
     need(a.request in requests["checker"] and a.request not in answered, f"{a.request} is not an open checker request")
     given = requests["checker"][a.request]
-    run = record_request(a, "checker", a.request, read_text(os.path.join(w, a.request)), "checker", set(given))
+    run = record_request(a, "checker", a.request, read_text(os.path.join(w, a.request)), "checker", set(given),
+                         inp)
     if run is None:
         return 3
     gpath = os.path.join(w, "glosses.json")
@@ -953,13 +1006,14 @@ def cmd_frames_strike(a):
 
 def cmd_frames_finish(a):
     w = a.workdir
-    check_frames_log(w, a.transcripts, check_inputs(w)["undrawn.json"])
+    inp = check_inputs(w)
+    check_frames_log(w, a.transcripts, inp)
     st, requests, answered = frames_state(w)
     states = {k: status(st[k]) for k in range(4)}
     need(all(s in ("kept", "dropped-code", "dropped-checker", "struck") for s in states.values()),
          "a frame is still waiting or needs a rewrite")
     rows = [r for r in read_jsonl(ledger_path(w)) if r["purpose"] in ("writer", "checker")]
-    account(w, a.transcripts, rows, set(request_shas(w)) | {r["prompt_sha256"] for r in rows})
+    account(w, a.transcripts, rows, set(request_shas(w)) | {r["prompt_sha256"] for r in rows}, inp)
     if states[0] != "kept":
         print("null: frame 0 not kept")
         return 4
@@ -1011,6 +1065,13 @@ def judge_rows(w, k, n=None):
             if r["purpose"] == "judge" and r["frame"] == k and (n is None or r["run"] == n)]
 
 
+def account_judges(w, tdir, inp, frames):
+    """17.5.4 for the judge runs of these frames and for every transcript of the test in the folder. Not for `run`: the
+    agent it records is unrecorded until then."""
+    account(w, tdir, [r for k in frames for r in judge_rows(w, k)],
+            {r["prompt_sha256"] for r in read_jsonl(ledger_path(w))} | set(test_prompts(w, inp)), inp)
+
+
 def count_hits(picks, pos, k):
     """17.6.1, 17.5.3: H from the picks and the trick's positions alone (no clue text enters it); a second void
     counts against what the frame is for."""
@@ -1031,7 +1092,7 @@ def frame_runs(w, tdir, k, inp):
     prompts, pos = judge_prompts(w, k, inp), [r["pos"] for r in inp["rounds.json"]]
     picks = {}
     for row in judge_rows(w, k):
-        run, reason = rescore(w, row, tdir, "judge", prompt=prompts[row["round"]])
+        run, reason = rescore(w, row, tdir, "judge", prompt=prompts[row["round"]], inp=inp)
         picks.setdefault(row["run"], {})[(row["round"], row["attempt"])] = None if reason else answer_of(run)["pick"]
     out = {}
     for n, p in sorted(picks.items()):
@@ -1080,24 +1141,26 @@ def check_order(w, tdir, k, inp):
 def check_record(w):
     """17.8.2: the record before the first judge call, against the files and the code's own findings."""
     inp = check_inputs(w)
-    expect("seed-commit", inp["seed"])
-    expect("drawn-sha256", ct.file_sha(os.path.join(w, "drawn-ids.txt")))
+    rule = inp["rule"]
+    expect(rule, "seed-commit", inp["seed"])
+    expect(rule, "drawn-sha256", ct.file_sha(os.path.join(w, "drawn-ids.txt")))
     for n, item in enumerate(inp["inputs"]["items"], 1):
-        expect(f"pool-file-{n}-sha256", ct.file_sha(item["path"]))
-    expect("pool-count", POOL_N)
+        expect(rule, f"pool-file-{n}-sha256", ct.file_sha(item["path"]))
+    expect(rule, "pool-count", POOL_N)
     kept = kept_frames(w)
     for k in kept:
-        expect(f"frame-{k}-sha256", ct.file_sha(os.path.join(w, f"frame-{k}.txt")))
-    found([k for k in range(4) if pinned(f"frame-{k}-sha256")] == kept, "section 16 records a frame not kept")
-    expect("judge-model", JUDGE_MODEL)
-    expect("judge-effort", JUDGE_EFFORT)
-    expect("threshold", threshold())
+        expect(rule, f"frame-{k}-sha256", ct.file_sha(os.path.join(w, f"frame-{k}.txt")))
+    found([k for k in range(4) if pinned(rule, f"frame-{k}-sha256")] == kept, "section 16 records a frame not kept")
+    expect(rule, "judge-model", JUDGE_MODEL)
+    expect(rule, "judge-effort", JUDGE_EFFORT)
+    expect(rule, "threshold", threshold())
     return inp
 
 
 def cmd_rounds(a):
     w = a.workdir
     inp = check_record(w)
+    account_judges(w, a.transcripts, inp, kept_frames(w))
     check_order(w, a.transcripts, a.frame, inp)
     out = [{"round": r, "prompt": p} for r, p in enumerate(judge_prompts(w, a.frame, inp))]
     write_json(os.path.join(w, f"prompts-frame{a.frame}.json"), out)
@@ -1144,10 +1207,8 @@ def cmd_score(a):
     inp = check_record(w)
     check_order(w, a.transcripts, k, inp)
     kept = kept_frames(w)
-    ledger = read_jsonl(ledger_path(w))
-    shas = {r["prompt_sha256"] for r in ledger} | set(test_prompts(w, inp))
     runs = frame_runs(w, a.transcripts, k, inp)
-    account(w, a.transcripts, judge_rows(w, k), shas)
+    account_judges(w, a.transcripts, inp, [k])
     need(a.run in runs, f"run {a.run} of frame {k} has no recorded round")
     res = runs[a.run]
     found(res[0] != "stopped", res[-1], INFRA)
@@ -1181,18 +1242,24 @@ def cmd_score(a):
 
 
 def cmd_template(a):
+    """17.8.3 after a pass; else 17.7.3, where frame 0 is one of the owner's routes after a null and only then: a frame
+    still to judge is no null. null: stopped is the person's to declare (`stopped`), so its file is taken as they left
+    it."""
     w = a.workdir
     inp = check_record(w)
     kept = kept_frames(w)
-    d = decisions(w, a.transcripts, inp, kept)
-    passed = next((j for j in sorted(kept) if j > 0 and (d[j] or (0, 0, ""))[2] == PASS_VERDICT), None)
+    account_judges(w, a.transcripts, inp, kept)
+    v = {j: (d or (0, 0, None))[2] for j, d in decisions(w, a.transcripts, inp, kept).items()}
+    passed = next((j for j in sorted(kept) if j > 0 and v[j] == PASS_VERDICT), None)
     if passed is not None:
         need(not a.null_route, "a longer frame passed: there is no null route")
-        expected = pinned(f"frame-{passed}-sha256")
     else:
-        need(a.null_route and 0 in kept, "no longer frame passed, and the null route was not given")
-        expected = pinned("frame-0-sha256")
-    template = pinned("template-sha256")
+        need(a.null_route, "no longer frame passed, and the null route was not given")
+        need(v[0] == NOT_CAUGHT or all(v[j] == LONG_VERDICT for j in kept if j > 0)
+             or os.path.isfile(os.path.join(w, "stopped.txt")),
+             "the test has not ended in a null: there is no null route")
+    expected = pinned(inp["rule"], f"frame-{passed or 0}-sha256")
+    template = pinned(inp["rule"], "template-sha256")
     found(template is not None and ct.file_sha(a.file) == template.lower(), "the template file is not template-sha256")
     found(template.lower() == expected.lower(), "template-sha256 is not the frame-N-sha256 of the chosen frame")
     print(f"template-sha256: {ct.file_sha(a.file)}")
@@ -1209,7 +1276,7 @@ def cmd_stopped(a):
 
 
 def cmd_labels(a):
-    print(f"labels: {labels()}")
+    print(f"labels: {labels(read_text(ct.RULE))}")
 
 
 # ----------------------------------------------------------------------------- command line
@@ -1223,9 +1290,9 @@ def parser():
         runp.add_argument(name, required=True)
     tr = argparse.ArgumentParser(add_help=False)
     tr.add_argument("--transcripts", required=True)
-    sub.add_parser("topics", parents=[base]).add_argument("--verdicts", required=True)
+    sub.add_parser("topics", parents=[base, tr]).add_argument("--verdicts", required=True)
     sub.add_parser("labels", parents=[base])
-    pool = sub.add_parser("pool", parents=[base])
+    pool = sub.add_parser("pool", parents=[base, tr])
     pool.add_argument("--items", nargs=4, required=True)
     pool.add_argument("--verdicts", required=True)
     pool.add_argument("--repo", required=True)
