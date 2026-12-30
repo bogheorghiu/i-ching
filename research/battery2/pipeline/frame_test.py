@@ -33,7 +33,7 @@ import control_topics as ct  # noqa: E402
 import frame_power as fp  # noqa: E402
 
 POOL_N, ROUNDS, DRAWN_N, THRESHOLD = 90, 20, 80, 7
-JUDGE_MODEL, JUDGE_EFFORT = "claude-opus-5-5", "medium"
+JUDGE_MODEL, JUDGE_EFFORT = "claude-opus-5-6", "medium"
 FRAME0_MAX, LONG_MIN, LONG_MAX = 40, 56, 72
 SEED_TEXT = "b2-frametest-2026-11-23:"
 REF = "origin/main"
@@ -1225,15 +1225,16 @@ def cmd_rounds(a):
     print(f"rounds: {len(out)}")
 
 
-def back_again(a, inp):
-    """The agents that infrastructure stops of the run before name, that no row records and that would now be read
-    without a stop. Once the new run has a round the old one is closed and they could not be recorded, so score would
-    stop on them for good."""
+def held_up(a, inp):
+    """The agents that infrastructure stops of the run before name and that no row records: (those that would now be
+    read without a stop, the others). Once the new run has a round the old one is closed and the first could not be
+    recorded, so score would stop on them for good. The others are what keeps the run before from going on."""
     named = {s["agent_id"] for s in read_jsonl(os.path.join(a.workdir, "stops.jsonl"))
              if s["frame"] == a.frame and s["run"] == a.run - 1 and s["kind"] == INFRA and s.get("agent_id")}
     named -= {r["agent_id"] for r in read_jsonl(ledger_path(a.workdir))}
     paths = {aid: transcript(a.transcripts, aid) for aid in named}
-    return sorted(aid for aid, p in paths.items() if os.path.isfile(p) and not stops_again(a.workdir, p, inp))
+    back = sorted(aid for aid, p in paths.items() if os.path.isfile(p) and not stops_again(a.workdir, p, inp))
+    return back, sorted(named - set(back))
 
 
 def cmd_run(a):
@@ -1259,9 +1260,15 @@ def cmd_run(a):
         need(a.deviation is not None, "a frame's rounds are run again only under a deviation (--deviation)")
         check_deviation(inp["inputs"]["repo"], a.deviation, a.frame, a.run)
         if not any(r["run"] == a.run for r in rows):
-            back = back_again(a, inp)
+            back, stuck = held_up(a, inp)
             need(not back, f"run {a.run - 1} stopped on agent {', '.join(back)}, whose transcript now reads fine: "
                            f"record it in run {a.run - 1}, since the cause of the stop has gone")
+            # 17.7.5 gives a new run for a run that a stop ended, not for one whose rounds did not suit: a stop since
+            # put right would otherwise let 20 new rounds take the place of rounds already answered.
+            before = frame_runs(w, a.transcripts, a.frame, inp).get(a.run - 1, ("to do",))
+            need(before[0] != "to do" or stuck,
+                 f"run {a.run - 1} of frame {a.frame} can go on: its stop was put right, so its rounds are finished "
+                 "there")
     same = [r for r in rows if r["run"] == a.run and r["round"] == a.round]
     need(all(r["attempt"] != a.attempt for r in same), "this attempt of this round is already recorded")
     if a.attempt == 2:
@@ -1305,6 +1312,11 @@ def cmd_score(a):
     if hits <= 1:
         print(f"note: H is {hits} of {ROUNDS}, a cue may have been read the wrong way round; the owner is told "
               "(17.6.6)")
+    for n, r in sorted(runs.items()):
+        if n != a.run:
+            print(f"run {n} of this frame: " + (f"scored, H {r[1]}" if r[0] == "scored" else
+                                                 f"not finished, {len(r[1])} rounds to run" if r[0] == "to do" else
+                                                 "stopped"))
     others = decisions(w, a.transcripts, inp, [j for j in kept if j != k])
     if d[0] != a.run:
         print(f"decision stands from run {d[0]}: {d[2]}" + (" (this run is later)" if a.run > d[0] else ""))

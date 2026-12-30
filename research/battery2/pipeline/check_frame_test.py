@@ -294,7 +294,7 @@ def each(*results):
 IDS = [0]
 
 
-def transcript(c, prompt, answer, model="claude-opus-5-5", effort="medium", tools=(), instr=INSTR, handback=True,
+def transcript(c, prompt, answer, model="claude-opus-5-6", effort="medium", tools=(), instr=INSTR, handback=True,
                change=None, text=None, handbacks=None, reminder="a reminder"):
     IDS[0] += 1
     aid = f"a{IDS[0]:05d}"
@@ -419,7 +419,7 @@ def st_frames(c):
 def st_record2(c, merged=True):
     lines = [(k, c.pool[k]) for k in ("seed-commit", "drawn-sha256", *(f"pool-file-{n}-sha256" for n in range(1, 5)))]
     lines += [("pool-count", "90")] + [(k, v) for k, v in c.frames.items() if k.startswith("frame-")]
-    set_rule(c, lines + [("judge-model", "claude-opus-5-5"), ("judge-effort", "medium"), ("threshold", "7")],
+    set_rule(c, lines + [("judge-model", "claude-opus-5-6"), ("judge-effort", "medium"), ("threshold", "7")],
              merged=merged)
 
 
@@ -1973,14 +1973,27 @@ def _():
     ok(judge(c, 0, 0, 2, run=2, deviation=8))
     complete(c, c.lost)
     named = give(c, judge_args(0, 0), c.lost, js({"pick": 1, "reason": "x"}))
-    c2 = frame0(range(8), skip=(19,))
-    stop_for_a_time(c2, 0, c2.t(c2.ledger()[-1]["agent_id"]), lack_effort)      # a stop that names no agent
-    deviate(c2, ALLOWED)
-    ok(judge(c2, 0, 0, 2, run=2, deviation=8))
-    n = len(c2.ledger())
-    closed = "run 1 of frame 0 is closed"
-    return each(refused(named, closed), refused(judge(c2, 0, 19, 2), closed),
-                len(c2.ledger()) == n)
+    return refused(named, "run 1 of frame 0 is closed")
+
+
+@case("re-run: refused while the run before can go on, its stop put right: answered rounds are not run again")
+def _():
+    c = frame0(range(9), skip=(19,))
+    stop_for_a_time(c, 0, c.t(c.ledger()[-1]["agent_id"]), lack_effort)      # a stop that names no agent
+    deviate(c, ALLOWED)
+    n = len(c.ledger())
+    new = transcript(c, prompts(c, 0)[0], GOOD_PICK)
+    early = give(c, judge_args(0, 0, 1, 2, 8), new, GOOD_PICK)
+    os.remove(c.t(new))
+    return each(refused(early, "run 1 of frame 0 can go on"), len(c.ledger()) == n, judge(c, 0, 19, 2)[0] == 0,
+                scored(score(c, 0))["H"] == "9")
+
+
+@case("score: the other runs of the frame are printed with what they hold")
+def _():
+    c = scored_twice()
+    return each("\nrun 2 of this frame: scored, H 3\n" in score(c, 0, 1)[1],
+                "\nrun 1 of this frame: scored, H 9\n" in score(c, 0, 2)[1])
 
 
 def stop_for_a_time(c, k, path, change):
@@ -2261,7 +2274,7 @@ def _():
     c = frame1(range(6))
     res = score(c, 1)
     return each(res[0] == 0, scored(res)["verdict"] == "passes",
-                "\nframe test passed: judge claude-opus-5-5, 20 rounds, 6 hits (frame 0: 9)\n" in res[1],
+                "\nframe test passed: judge claude-opus-5-6, 20 rounds, 6 hits (frame 0: 9)\n" in res[1],
                 refused(rounds(c, 2), "has passed"), refused(rounds(c, 0), "has passed"))
 
 
