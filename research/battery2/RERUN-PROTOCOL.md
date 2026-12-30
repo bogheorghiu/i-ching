@@ -13,8 +13,12 @@ fixed before anyone has seen a result, the same reason `PREREG.md` fixed the adm
 A run that changes any of these is a new battery, reported as such, not a re-run. Two exceptions, both re-runs: a threshold raised under PREREG decision 1 after the first run's results, and a new scorer version. In both, every earlier run is judged again under the change, and old and new verdicts are both reported.
 
 - The frozen item set and its blocks, by the composition rule and seed recorded at freeze (not written yet;
-  the composition step on the plan page). Its commit on the private branch `battery2-keys` of
-  `bogheorghiu/delegation-results` is named in every run report.
+  the composition step on the plan page). Its commit on the branch `battery2-keys` of the private repo
+  `bogheorghiu/i-ching-keys` is named in every run report. The branch was copied there on 2026-12-20 with
+  its history unchanged (head 3cbb967, 36 commits), so a `battery2-keys` commit that an older file places in
+  `bogheorghiu/delegation-results` is the same commit in `i-ching-keys`. From that date, everything this repo's files send to `battery2-keys`
+  goes to `i-ching-keys` only, whichever repo an older file names; the copy in `delegation-results` is no
+  longer written to.
 - The 24 negative controls (not built yet; `final-design.md` §B), and the items chosen for repeat samples
   (40) and paraphrases (30) (`final-design.md` §F), all fixed at freeze with recorded seeds. If the §H overrun
   rule cuts paraphrases or repeat samples in a run, the run report says what was cut.
