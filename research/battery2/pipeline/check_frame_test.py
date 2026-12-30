@@ -1985,7 +1985,8 @@ def _():
     new = transcript(c, prompts(c, 0)[0], GOOD_PICK)
     early = give(c, judge_args(0, 0, 1, 2, 8), new, GOOD_PICK)
     os.remove(c.t(new))
-    return each(refused(early, "run 1 of frame 0 can go on"), len(c.ledger()) == n, judge(c, 0, 19, 2)[0] == 0,
+    return each(refused(early, "run 1 of frame 0 can go on"), len(c.ledger()) == n,
+                judge(c, 0, 19, pick_for(c, 19, False))[0] == 0,
                 scored(score(c, 0))["H"] == "9")
 
 
